@@ -9,6 +9,9 @@ Update first: `git pull https://github.com/franc417/Tailscale-SSH.git main`
 agent, Sunshine and the supervisor, and `meshd enable|disable|start|stop|restart|logs|login|pair` manage them. See
 [MESHD.md](MESHD.md). The commands below are the lower-level pieces it is built from.
 
+On the phone, in Termux, `meshphone` (see [MESH-PHONE.md](MESH-PHONE.md)) sets up and runs a Linux desktop for the Mesh app:
+`meshphone setup|gui|start|stop|status|secret|logs|shell`.
+
 ## First time on a computer (or to repair one)
 
 | Command | What it does |

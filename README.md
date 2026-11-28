@@ -229,6 +229,13 @@ Needs the computer (Linux with a desktop session; tested on Arch + GNOME/Wayland
 Not on Tailscale (or another account)? Run `python3 mesh_input.py pair-info` on the computer and paste its output
 into the *Pairing info* box instead; that path uses a token and works on a LAN.
 
+### A desktop on the phone itself (Termux)
+
+`meshphone.py` runs in Termux and sets up a Linux desktop on the phone (proot-distro + XFCE/LXQt/MATE/Openbox + a local
+VNC server + sound from the phone). It detects a desktop that is already there (use it, or delete it and install another)
+and offers a choice when there is none. In Termux: `python3 meshphone.py setup`. Details and what is not built yet:
+[docs/MESH-PHONE.md](docs/MESH-PHONE.md).
+
 What is not proven yet: it has been tried on one computer and one phone. Streaming a phone-shaped virtual screen
 (`screen-phone`), the Leave button's music handling, and the per-desktop sound choice still need real-device testing
 (see MESH-TESTING.md for the current list).
