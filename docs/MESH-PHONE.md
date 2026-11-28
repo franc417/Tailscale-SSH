@@ -4,7 +4,7 @@
 desktop. It is the phone-side sibling of `meshd` (which sets up a computer).
 
 ```
-Termux ── proot-distro ── Debian / Ubuntu / Arch / Fedora
+Termux ── proot-distro ── Debian / Ubuntu / Fedora (or a container you already have)
                            ├─ a desktop of your choice (XFCE, LXQt, MATE, Openbox)
                            ├─ a TigerVNC server on 127.0.0.1:5901 (password only)
                            └─ sound through Termux's PulseAudio, so it plays from the phone
@@ -27,7 +27,9 @@ python3 meshphone.py setup
 `setup` makes a `meshphone` command, then walks through:
 
 1. **Termux tools**: `proot-distro` and `pulseaudio`, if missing.
-2. **Distribution**: Debian (recommended), Ubuntu, Arch Linux or Fedora. One that is already installed is offered first.
+2. **Distribution**: any distribution you already have in proot-distro is offered first (whatever it is called, as long as
+   it uses apt, pacman or dnf; both proot-distro 5's `containers/<name>` and the older layout are understood). To install
+   a new one: Debian (recommended), Ubuntu or Fedora. An existing container is never installed again.
 3. **Looking for a desktop** inside the distribution. This is the decision:
    - **A desktop is found** → *use it*, or *delete it and install another*. Deleting asks first and removes only the
      packages Mesh would install for that desktop (your files and settings in the home folder stay).

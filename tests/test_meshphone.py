@@ -285,18 +285,61 @@ def test_end_of_input_is_a_clear_failure():
 
 def test_pick_distro_flag_state_installed_menu():
     a, _ = asker("")
-    assert mp.pick_distro("ubuntu", {}, [], a).alias == "ubuntu"
+    assert mp.pick_distro("ubuntu", {}, [], a).alias == "ubuntu"                               # installable by name
+    assert mp.pick_distro("ubuntu", {}, ["ubuntu"], a).alias == "ubuntu"
+    with pytest.raises(mp.Fail) as e:
+        mp.pick_distro("gentoo", {}, ["ubuntu"], a)
+    assert "installable" in str(e.value) and "installed: ubuntu" in str(e.value)
     with pytest.raises(mp.Fail):
-        mp.pick_distro("gentoo", {}, [], a)
-    assert mp.pick_distro(None, {"distro": "debian"}, ["debian"], a).alias == "debian"      # same as last time, no question
+        mp.pick_distro("archlinux", {}, [], a)                                                  # no Docker Arch for phones: only if you already have one
+    assert mp.pick_distro("archlinux", {}, ["archlinux"], a).alias == "archlinux"
+    assert mp.pick_distro(None, {"distro": "debian"}, ["debian"], a).alias == "debian"          # same as last time, no question
     a, _ = asker("")
-    assert mp.pick_distro(None, {}, [], a).alias == "debian"                                   # menu, default Debian
+    assert mp.pick_distro(None, {}, [], a).alias == "debian"                                    # menu, default Debian
+    assert [d.alias for d in mp.DISTROS] == ["debian", "ubuntu", "fedora"]
     a, _ = asker("3")
-    assert mp.pick_distro(None, {}, [], a).alias == "archlinux"
+    assert mp.pick_distro(None, {}, [], a).alias == "fedora"
     a, _ = asker("1")
-    assert mp.pick_distro(None, {}, ["fedora"], a).alias == "fedora"                           # use the one already installed
+    assert mp.pick_distro(None, {}, ["ubuntu"], a).alias == "ubuntu"                            # use the one already installed
+    a, out = asker("1")
+    chosen = mp.pick_distro(None, {}, ["my-arch", "ubuntu"], a)                                 # any name works
+    assert chosen.alias == "my-arch" and chosen.pm == "" and any("Use my-arch" in line for line in out)
     a, _ = asker("2", "2")
-    assert mp.pick_distro(None, {}, ["fedora"], a).alias == "ubuntu"                           # or install another
+    assert mp.pick_distro(None, {}, ["fedora"], a).alias == "ubuntu"                            # or install another
+
+
+def test_installed_distros_sees_both_proot_distro_layouts_and_any_name(tmp_path):
+    paths = mp.Paths(prefix=str(tmp_path / "usr"), home=str(tmp_path / "home"))
+    assert mp.installed_distros(paths) == []
+    os.makedirs(os.path.join(paths.distro_root, "containers", "ubuntu", "rootfs"))             # proot-distro 5
+    os.makedirs(os.path.join(paths.distro_root, "containers", "work-arch", "rootfs"))
+    os.makedirs(os.path.join(paths.distro_root, "containers", "half-made"))                    # no rootfs: not installed
+    os.makedirs(os.path.join(paths.distro_root, "installed-rootfs", "debian"))                 # older proot-distro
+    assert mp.installed_distros(paths) == ["ubuntu", "work-arch", "debian"]
+    assert paths.rootfs("ubuntu").endswith(os.path.join("containers", "ubuntu", "rootfs"))
+    assert paths.rootfs("debian").endswith(os.path.join("installed-rootfs", "debian"))
+    assert paths.rootfs("nothing").endswith(os.path.join("containers", "nothing", "rootfs"))   # the new place when it is not there yet
+
+
+def test_a_distro_you_already_have_is_not_installed_again(tmp_path):
+    """The case that failed on a real phone: proot-distro 5 had 'ubuntu' already, setup tried to install it."""
+    sh = FakeSh(probe(*FULL_BASE, "gui=xfce"))
+    d = make_deps(tmp_path, sh, answers=["1", "1"])      # use ubuntu | use XFCE
+    install_distro(d, "ubuntu")
+    assert mp.do_setup(d, Args()) == 0
+    assert not any(a[:2] == ["proot-distro", "install"] for a, _ in sh.calls)
+    assert mp.load_state(d.paths)["distro"] == "ubuntu"
+    assert any("Using Ubuntu" in line for line in d.lines)
+
+
+def test_a_container_with_its_own_name_and_pacman_is_used_as_it_is(tmp_path):
+    sh = FakeSh(probe("pm=pacman"))
+    d = make_deps(tmp_path, sh, answers=["1", ""])       # use my-arch | XFCE (default)
+    install_distro(d, "my-arch")
+    assert mp.do_setup(d, Args()) == 0
+    install = next(s for s in sh.scripts() if "pacman" in s and "-Syu" in s)
+    assert "tigervnc" in install and "xfce4" in install
+    assert mp.load_state(d.paths)["pm"] == "pacman" and mp.load_state(d.paths)["distro"] == "my-arch"
 
 
 # ---------------------------------------------------------------- package manager scripts
@@ -414,8 +457,8 @@ def test_setup_from_nothing_installs_everything_and_writes_the_files(tmp_path):
     assert not any("purge" in s for s in scripts)                 # nothing to delete
     state = mp.load_state(d.paths)
     assert state["distro"] == "debian" and state["gui"] == "xfce" and state["session"] == "startxfce4" and state["port"] == 5901
-    session = os.path.join(d.paths.user_dir("debian"), "session.sh")
-    assert "startxfce4" in open(session).read() and os.access(session, os.X_OK)
+    writes = [i for a, i in sh.calls if a[-1] == mp.write_session_script_command()]
+    assert writes and "startxfce4" in writes[0] and writes[0].startswith("#!/bin/sh")      # the start script goes in on stdin
     secret = mp.read_secret(d.paths)
     assert len(secret) == mp.SECRET_LENGTH and all(c in mp.SECRET_ALPHABET for c in secret)
     assert oct(os.stat(d.paths.secret_file).st_mode & 0o777) == "0o600"
@@ -432,7 +475,7 @@ def test_setup_uses_the_desktop_it_finds_when_told_to_keep(tmp_path):
     assert not any("apt-get install" in s or "purge" in s for s in sh.scripts())     # everything is there already: no package work
     state = mp.load_state(d.paths)
     assert state["gui"] == "lxqt" and state["session"] == "startlxqt"
-    assert "startlxqt" in open(os.path.join(d.paths.user_dir("debian"), "session.sh")).read()
+    assert any(a[-1] == mp.write_session_script_command() and "startlxqt" in i for a, i in sh.calls)
 
 
 def test_setup_installs_the_vnc_pieces_when_a_desktop_is_there_but_the_server_is_not(tmp_path):

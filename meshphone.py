@@ -50,16 +50,17 @@ class Fail(Exception):
 
 @dataclass(frozen=True)
 class Distro:
-    alias: str          # proot-distro's name for it
+    alias: str          # the container's name in proot-distro
     title: str
-    pm: str             # apt | pacman | dnf
-    note: str
+    pm: str = ""        # apt | pacman | dnf; empty = learned by looking inside
+    note: str = ""
 
 
+# What setup can install by name. A container you already have works whatever it is called, as long as it uses apt, pacman or dnf
+# (an Arch Linux ARM container made another way is fine; Docker's own Arch image is not built for phones, so it is not offered).
 DISTROS: List[Distro] = [
     Distro("debian", "Debian", "apt", "recommended: the most tried for desktops on a phone"),
     Distro("ubuntu", "Ubuntu", "apt", "same packages as Debian, a little bigger"),
-    Distro("archlinux", "Arch Linux", "pacman", "rolling release; fewer people have tried it in proot"),
     Distro("fedora", "Fedora", "dnf", "fewer people have tried it in proot"),
 ]
 
@@ -257,8 +258,15 @@ class Paths:
     def outer_pid_file(self) -> str:
         return os.path.join(self.conf_dir, "session-outer.pid")
 
+    @property
+    def distro_root(self) -> str:
+        return os.path.join(self.prefix, "var", "lib", "proot-distro")
+
     def rootfs(self, alias: str) -> str:
-        return os.path.join(self.prefix, "var", "lib", "proot-distro", "installed-rootfs", alias)
+        """proot-distro 5 keeps containers/<name>/rootfs; older versions installed-rootfs/<name>. The one that exists, else the new place."""
+        new = os.path.join(self.distro_root, "containers", alias, "rootfs")
+        old = os.path.join(self.distro_root, "installed-rootfs", alias)
+        return old if not os.path.isdir(new) and os.path.isdir(old) else new
 
     def user_dir(self, alias: str, user: str = USER) -> str:
         """The folder the desktop keeps its files in, seen from Termux (it is just a folder inside the distro's root)."""
@@ -397,21 +405,27 @@ def parse_size(text: str) -> str:
     return f"{int(m.group(1))}x{int(m.group(2))}"
 
 
+def known_distro(alias: str) -> Distro:
+    return next((d for d in DISTROS if d.alias == alias), Distro(alias, alias, "", "already installed"))
+
+
 def pick_distro(wanted: Optional[str], state: dict, installed: List[str], asker: Asker) -> Distro:
     by_alias = {d.alias: d for d in DISTROS}
     if wanted:
-        if wanted not in by_alias:
-            raise Fail(f"'{wanted}' is not one of: " + ", ".join(by_alias))
-        return by_alias[wanted]
+        if wanted in installed:
+            return known_distro(wanted)
+        if wanted in by_alias:
+            return by_alias[wanted]
+        raise Fail(f"'{wanted}' is not installed and cannot be installed by that name; installable: " + ", ".join(by_alias)
+                   + ("; installed: " + ", ".join(installed) if installed else ""))
     last = state.get("distro")
-    if last in by_alias and last in installed:
-        return by_alias[last]
-    have = [by_alias[a] for a in installed if a in by_alias]
-    if have:
-        options = [(f"Use {d.title}", "already installed") for d in have] + [("Install another distribution", "")]
+    if last and last in installed:
+        return known_distro(last)
+    if installed:
+        options = [(f"Use {name}", "already installed") for name in installed] + [("Install another distribution", "")]
         i = asker.choose("A Linux distribution is already installed:", options, 0, "--distro NAME")
-        if i < len(have):
-            return have[i]
+        if i < len(installed):
+            return known_distro(installed[i])
     options = [(d.title, d.note) for d in DISTROS]
     return DISTROS[asker.choose("Which Linux distribution?", options, 0, "--distro " + "|".join(by_alias))]
 
@@ -493,6 +507,11 @@ def pm_remove_script(pm: str, packages: List[str]) -> str:
 
 def create_user_script() -> str:
     return f"id {USER} >/dev/null 2>&1 || useradd -m -s /bin/bash {USER}"
+
+
+def write_session_script_command() -> str:
+    """Reads the start script on stdin and stores it in the desktop user's home."""
+    return 'mkdir -p "$HOME/.meshphone" && cat > "$HOME/.meshphone/session.sh" && chmod 755 "$HOME/.meshphone/session.sh"'
 
 
 def set_password_script() -> str:
@@ -618,7 +637,18 @@ def is_termux(environ: dict) -> bool:
 
 
 def installed_distros(paths: Paths) -> List[str]:
-    return [dist.alias for dist in DISTROS if os.path.isdir(paths.rootfs(dist.alias))]
+    """Every container that has a root filesystem, under whatever name it was given (both proot-distro layouts)."""
+    names: List[str] = []
+    for folder, sub in (("containers", "rootfs"), ("installed-rootfs", "")):
+        base = os.path.join(paths.distro_root, folder)
+        try:
+            entries = sorted(os.listdir(base))
+        except OSError:
+            continue
+        for name in entries:
+            if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", name) and os.path.isdir(os.path.join(base, name, sub)) and name not in names:
+                names.append(name)
+    return names
 
 
 # ---------------------------------------------------------------- start / stop / status
@@ -792,7 +822,7 @@ def step_look_for_gui(d: Deps, distro: Distro) -> Probe:
     if not probe.pm and not d.dry:
         raise Fail(f"{distro.alias} has no package manager I know (apt, pacman, dnf)")
     if not probe.pm:
-        probe.pms = [distro.pm]
+        probe.pms = [distro.pm or "apt"]
     found = probe.found_guis()
     if found:
         d.say("Found: " + ", ".join(GUI_BY_KEY[k].title for k in found))
@@ -802,7 +832,7 @@ def step_look_for_gui(d: Deps, distro: Distro) -> Probe:
 
 
 def step_apply_gui(d: Deps, distro: Distro, probe: Probe, plan: GuiPlan) -> None:
-    pm = probe.pm or distro.pm
+    pm = probe.pm or distro.pm or "apt"
     if plan.remove:
         packages: List[str] = []
         for key in plan.remove:
@@ -833,16 +863,11 @@ def step_user_and_files(d: Deps, distro: Distro, state: dict, gui_key: str, size
     d.step("The desktop user, password and start script")
     if in_distro(d, distro.alias, create_user_script()).returncode != 0:
         raise Fail(f"could not create the '{USER}' user inside {distro.alias}")
-    folder = d.paths.user_dir(distro.alias)
     session_cmd = GUI_BY_KEY[gui_key].session
-    if d.dry:
-        d.say(f"  [dry run] would write {os.path.join(folder, 'session.sh')}")
-    else:
-        os.makedirs(folder, exist_ok=True)
-        path = os.path.join(folder, "session.sh")
-        with open(path, "w", encoding="utf-8") as f:
-            f.write(session_script(size, dpi, session_cmd))
-        os.chmod(path, 0o755)
+    res = in_distro(d, distro.alias, write_session_script_command(), user=USER,
+                    input=session_script(size, dpi, session_cmd), capture=True)
+    if res.returncode != 0:
+        raise Fail("could not write the start script inside the distro: " + (res.stdout.strip()[:200] or "proot-distro failed"))
     res = in_distro(d, distro.alias, set_password_script(), user=USER, input=secret + "\n", capture=True)
     if res.returncode != 0:
         raise Fail("could not set the VNC password: " + (res.stdout.strip()[:200] or "vncpasswd is missing"))
@@ -861,12 +886,11 @@ def do_setup(d: Deps, args) -> int:
     else:
         if not state.get("distro"):
             raise Fail(f"nothing is set up yet: run  {APP} setup")
-        by_alias = {x.alias: x for x in DISTROS}
-        distro = by_alias.get(state["distro"])
-        if distro is None or not (d.dry or os.path.isdir(d.paths.rootfs(distro.alias))):
+        distro = known_distro(state["distro"])
+        if not (d.dry or os.path.isdir(d.paths.rootfs(distro.alias))):
             raise Fail(f"the {state['distro']} distribution is gone: run  {APP} setup")
     probe = step_look_for_gui(d, distro)
-    pm = probe.pm or distro.pm
+    pm = probe.pm or distro.pm or "apt"
     plan = plan_gui(probe.found_guis(), pm, args.gui, args.replace, d.asker)
     step_apply_gui(d, distro, probe, plan)
     secret = args.secret or (read_secret(d.paths) if not getattr(args, "new_secret", False) else "") or new_secret()
@@ -996,7 +1020,7 @@ def build_parser() -> argparse.ArgumentParser:
         sp.add_argument("--dpi", type=int, help=f"text scale of the desktop, default {DEFAULT_DPI}")
         sp.add_argument("--no-test", action="store_true", help="skip the start-and-stop check at the end")
         if setup_flags:
-            sp.add_argument("--distro", metavar="NAME", help="debian, ubuntu, archlinux or fedora")
+            sp.add_argument("--distro", metavar="NAME", help="the name of a distribution you already have in proot-distro, or debian, ubuntu or fedora to install")
             sp.add_argument("--force", action="store_true", help="run even though this does not look like Termux")
 
     common(sub.add_parser("setup", help="one-time setup: distro, desktop, VNC server, sound"), True)
