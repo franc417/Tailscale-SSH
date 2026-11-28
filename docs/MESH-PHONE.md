@@ -47,7 +47,7 @@ delete what is there, and `--yes`.
 
 | command | what it does |
 | --- | --- |
-| `meshphone` / `meshphone status` | what is installed and running (`--json` for the app) |
+| `meshphone` / `meshphone status` | what is installed and running, with the same Tailscale line as `meshd` (`--json` for the app) |
 | `meshphone setup` | the one-time setup above; safe to run again (keeps the distro and the password) |
 | `meshphone gui` | only the desktop decision again: use it, or delete it and install another |
 | `meshphone start` | start the desktop in the background and wait until it answers (`--size 1920x864`, `--dpi 140`) |
@@ -58,6 +58,13 @@ delete what is there, and `--yes`.
 
 `meshphone setup --dry-run` prints every command without running it. `--size WxH` sets the desktop's shape (default
 1600x720); pick your phone screen's shape to get no black bars.
+
+## Tailscale line
+
+`meshphone status` shows `● Tailscale  connected  <name> · <account>` like `meshd`. On a phone the Tailscale **app** is what is
+connected, and Termux cannot ask an app for its account, so the line shows the phone's own Tailscale address (100.x.y.z)
+instead, and the account name only when a `tailscale` command exists in Termux. The desktop on this phone itself does not
+need Tailscale (it only talks over 127.0.0.1); the line is there because Mesh reaches your computers through it.
 
 ## Security
 

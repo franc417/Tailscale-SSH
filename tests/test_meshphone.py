@@ -730,3 +730,86 @@ def test_rfb_banner_against_a_real_listener():
     t.join(2)
     srv.close()
     assert mp.rfb_banner("127.0.0.1", port, 0.3) == ""          # nothing there any more
+
+
+# ---------------------------------------------------------------- the Tailscale row (like meshd's)
+
+FIB = """Main:
+  +-- 0.0.0.0/0 3 0 5
+     |-- 0.0.0.0
+        /0 universe UNICAST
+     +-- 100.64.0.0/10 2 0 2
+        |-- 100.100.100.100
+           /32 universe UNICAST
+        |-- 100.101.102.103
+           /32 host LOCAL
+     |-- 192.168.1.20
+        /32 host LOCAL
+"""
+
+
+def test_tailnet_address_range():
+    assert mp.is_tailnet_ip("100.64.0.1") and mp.is_tailnet_ip("100.127.255.254") and mp.is_tailnet_ip("100.101.102.103")
+    assert not mp.is_tailnet_ip("100.63.0.1") and not mp.is_tailnet_ip("100.128.0.1") and not mp.is_tailnet_ip("192.168.1.20")
+    assert not mp.is_tailnet_ip("") and not mp.is_tailnet_ip("fd7a::1")
+
+
+def test_fib_trie_gives_only_the_phones_own_addresses():
+    assert mp.parse_fib_trie(FIB) == ["100.101.102.103", "192.168.1.20"]      # not the route to 100.100.100.100
+
+
+def test_ip_and_ifconfig_output():
+    assert mp.parse_ip_addr("2: wlan0    inet 192.168.1.20/24 brd 1 scope global wlan0\n3: tun0    inet 100.101.102.103/32 scope global tun0") == ["192.168.1.20", "100.101.102.103"]
+    assert mp.parse_ip_addr("tun0: flags\n        inet 100.101.102.103  netmask 255.255.255.255") == ["100.101.102.103"]
+    assert mp.parse_ip_addr("inet addr:100.101.102.103  Mask:255.0.0.0") == ["100.101.102.103"]
+
+
+class TsSh:
+    def __init__(self, have=(), outputs=None):
+        self.have = set(have)
+        self.outputs = outputs or {}
+
+    def which(self, name):
+        return name if name in self.have else None
+
+    def run(self, args, input=None, capture=False):
+        out = self.outputs.get(args[0])
+        return mp.Result(0, out) if out is not None else mp.Result(1, "")
+
+
+def test_tailscale_with_the_command_matches_meshd():
+    status = json.dumps({"BackendState": "Running", "Self": {"UserID": 7, "DNSName": "pixel.tail1234.ts.net.", "TailscaleIPs": ["100.1.2.3", "fd7a::1"]},
+                         "User": {"7": {"LoginName": "franc@example.com"}}})
+    ts = mp.tailscale_summary(TsSh({"tailscale"}, {"tailscale": status}))
+    assert ts["state"] == "connected" and ts["name"] == "pixel" and ts["login"] == "franc@example.com" and ts["ip"] == "100.1.2.3"
+    row = mp.tailscale_row(ts)
+    assert (row.name, row.level, row.word, row.detail) == ("Tailscale", "ok", "connected", "pixel · franc@example.com")
+    stopped = mp.tailscale_summary(TsSh({"tailscale"}, {"tailscale": json.dumps({"BackendState": "Stopped", "Self": {}})}))
+    assert stopped["state"] == "off" and mp.tailscale_row(stopped).level == "wait"
+
+
+def test_tailscale_on_a_phone_is_the_address_the_app_gives_it():
+    nofile = lambda p: (_ for _ in ()).throw(OSError())
+    ts = mp.tailscale_summary(TsSh(set()), read_file=lambda p: FIB)
+    assert ts["state"] == "connected" and ts["ip"] == "100.101.102.103" and ts["login"] == ""
+    row = mp.tailscale_row(ts)
+    assert row.level == "ok" and row.detail == "100.101.102.103"              # no account name: Termux cannot ask the app
+    via_ip = mp.tailscale_summary(TsSh({"ip"}, {"ip": "3: tun0    inet 100.90.80.70/32 scope global tun0"}), read_file=nofile)
+    assert via_ip["state"] == "connected" and via_ip["ip"] == "100.90.80.70"
+    off = mp.tailscale_summary(TsSh({"ip"}, {"ip": "2: wlan0    inet 192.168.1.20/24 scope global wlan0"}), read_file=nofile)
+    assert off["state"] == "off"
+    unknown = mp.tailscale_summary(TsSh(set()), read_file=nofile)
+    assert unknown["state"] == "unknown" and mp.tailscale_row(unknown).word == "not seen"
+
+
+def test_the_status_screen_and_json_carry_the_tailscale_row(tmp_path):
+    d = make_deps(tmp_path, FakeSh(), banners=[""])
+    mp.save_state(d.paths, STATE)
+    install_distro(d)
+    rows = mp.gather_rows(d, STATE)
+    assert [r.name for r in rows][:2] == ["Termux tools", "Tailscale"]
+
+    class A:
+        json = True
+    mp.do_status(d, A())
+    assert "tailscale" in json.loads(d.lines[-1]) and "state" in json.loads(d.lines[-1])["tailscale"]

@@ -733,6 +733,72 @@ def stop_desktop(d: Deps, state: dict) -> bool:
     return not d.banner("127.0.0.1", PORT, 1.0)
 
 
+def _short_name(dns_name: str) -> str:
+    return dns_name.split(".")[0] if dns_name else ""
+
+
+def is_tailnet_ip(ip: str) -> bool:
+    """Tailscale's addresses: 100.64.0.0/10."""
+    m = re.fullmatch(r"100\.(\d{1,3})\.\d{1,3}\.\d{1,3}", ip.strip())
+    return bool(m) and 64 <= int(m.group(1)) <= 127
+
+
+def parse_fib_trie(text: str) -> List[str]:
+    """The IPv4 addresses this phone itself has, from /proc/net/fib_trie (a '/32 host LOCAL' line follows each one)."""
+    found: List[str] = []
+    lines = text.splitlines()
+    for i, line in enumerate(lines[:-1]):
+        m = re.search(r"\|--\s+(\d+\.\d+\.\d+\.\d+)\s*$", line)
+        if m and "/32 host LOCAL" in lines[i + 1] and m.group(1) not in found:
+            found.append(m.group(1))
+    return found
+
+
+def parse_ip_addr(text: str) -> List[str]:
+    """IPv4 addresses from `ip -4 addr` or `ifconfig` output."""
+    return re.findall(r"inet (?:addr:)?(\d+\.\d+\.\d+\.\d+)", text)
+
+
+def tailscale_summary(sh, read_file: Callable[[str], str] = lambda p: open(p, encoding="utf-8").read()) -> dict:
+    """{"state": connected | off | unknown | missing, "ip", "name", "login", "how"}.
+
+    On a computer meshd asks the `tailscale` command. A phone has the Tailscale app instead, which Termux cannot ask, so without the command
+    this looks for the phone's own Tailscale address (100.x.y.z): enough to say whether the phone is on the tailnet, not whose account it is.
+    """
+    if sh.which("tailscale"):
+        res = sh.run(["tailscale", "status", "--json"], capture=True)
+        try:
+            data = json.loads(res.stdout) if res.returncode == 0 else None
+        except ValueError:
+            data = None
+        if isinstance(data, dict):
+            me = data.get("Self") or {}
+            login = ((data.get("User") or {}).get(str(me.get("UserID"))) or {}).get("LoginName") or ""
+            ips = [i for i in (me.get("TailscaleIPs") or []) if ":" not in str(i)]
+            state = data.get("BackendState") or "error"
+            return {"state": "connected" if state == "Running" else "off", "ip": ips[0] if ips else "", "login": str(login),
+                    "name": _short_name(str(me.get("DNSName") or me.get("HostName") or "")), "how": "tailscale command"}
+    addresses: List[str] = []
+    readable = False
+    for args in (["ip", "-4", "-o", "addr"], ["ifconfig"]):
+        if sh.which(args[0]):
+            res = sh.run(args, capture=True)
+            if res.returncode == 0 and res.stdout.strip():
+                readable = True
+                addresses += parse_ip_addr(res.stdout)
+                break
+    if not addresses:
+        try:
+            addresses = parse_fib_trie(read_file("/proc/net/fib_trie"))
+            readable = readable or bool(addresses)
+        except OSError:
+            pass
+    tail = next((a for a in addresses if is_tailnet_ip(a)), "")
+    if tail:
+        return {"state": "connected", "ip": tail, "login": "", "name": "", "how": "address on this phone"}
+    return {"state": "off" if readable else "unknown", "ip": "", "login": "", "name": "", "how": "address on this phone"}
+
+
 @dataclass
 class Row:
     name: str
@@ -741,12 +807,23 @@ class Row:
     detail: str = ""
 
 
+def tailscale_row(ts: dict) -> Row:
+    """Same line as meshd's. The phone's account is only known when the tailscale command is there; otherwise it is the phone's address."""
+    if ts["state"] == "connected":
+        who = " · ".join(x for x in (ts["name"] or ts["ip"], ts["login"]) if x)
+        return Row("Tailscale", "ok", "connected", who or "on the tailnet")
+    if ts["state"] == "off":
+        return Row("Tailscale", "wait", "off", "open the Tailscale app on the phone and connect (the desktop on this phone does not need it)")
+    return Row("Tailscale", "wait", "not seen", "Termux cannot see the Tailscale app here; connect it in the app (the desktop on this phone does not need it)")
+
+
 def gather_rows(d: Deps, state: dict) -> List[Row]:
     rows: List[Row] = []
     which = d.sh.which
     missing = [p for p in ("proot-distro", "pulseaudio") if not which(p)]
     rows.append(Row("Termux tools", "ok" if not missing else "bad", "installed" if not missing else "missing",
                     "proot-distro, pulseaudio" if not missing else "missing: " + ", ".join(missing)))
+    rows.append(tailscale_row(tailscale_summary(d.sh)))
     alias = state.get("distro", "")
     if not alias:
         rows.append(Row("Distribution", "wait", "not set up", f"run  {APP} setup"))
@@ -947,7 +1024,7 @@ def do_status(d: Deps, args) -> int:
         running = bool(d.banner("127.0.0.1", PORT, 1.0))
         d.out(json.dumps({"configured": bool(state.get("distro") and state.get("gui")), "running": running, "host": "127.0.0.1",
                           "port": PORT, "distro": state.get("distro", ""), "gui": state.get("gui", ""),
-                          "size": state.get("size", DEFAULT_SIZE), "sound": sound_running(d)}))
+                          "size": state.get("size", DEFAULT_SIZE), "sound": sound_running(d), "tailscale": tailscale_summary(d.sh)}))
         return 0
     d.out(render_status(gather_rows(d, state), d.style))
     return 0
