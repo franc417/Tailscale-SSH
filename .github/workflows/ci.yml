@@ -41,7 +41,9 @@ jobs:
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: "8.9"
-      - name: Test mesh-core (includes the live test against mesh_input.py)
+      - name: Install a real VNC server for the live VNC test
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq tigervnc-standalone-server tigervnc-tools x11-xserver-utils
+      - name: Test mesh-core (includes the live tests against mesh_input.py and a real VNC server)
         working-directory: android
         env:
           MESH_REQUIRE_INTEGRATION: "1"   # a missing python3/openssl must fail, not silently skip the live tests
