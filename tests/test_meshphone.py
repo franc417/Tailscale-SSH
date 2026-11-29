@@ -813,3 +813,65 @@ def test_the_status_screen_and_json_carry_the_tailscale_row(tmp_path):
         json = True
     mp.do_status(d, A())
     assert "tailscale" in json.loads(d.lines[-1]) and "state" in json.loads(d.lines[-1])["tailscale"]
+
+
+# ---------------------------------------------------------------- connect: what the Mesh app calls
+
+def run_connect(d, wait=5.0):
+    import contextlib
+    import io
+
+    class A:
+        pass
+    A.wait = wait
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        code = mp.do_connect(d, A())
+    fields = dict(line.split("=", 1) for line in buf.getvalue().splitlines())
+    return code, fields, buf.getvalue()
+
+
+def test_connect_says_when_nothing_is_set_up(tmp_path):
+    code, fields, _ = run_connect(make_deps(tmp_path))
+    assert code == 1 and fields["ready"] == "false" and fields["setup"] == "true" and "setup" in fields["error"]
+
+
+def test_connect_starts_the_desktop_and_prints_only_key_value_lines(tmp_path):
+    sh = FakeSh()
+    d = make_deps(tmp_path, sh, banners=["", "RFB 003.008"], alive=lambda pid: True)
+    install_distro(d)
+    mp.save_state(d.paths, dict(STATE))
+    mp.write_secret(d.paths, "abcd2345")
+    code, fields, text = run_connect(d)
+    assert code == 0
+    assert fields == {"ready": "true", "host": "127.0.0.1", "port": "5901", "secret": "abcd2345", "size": "1600x720", "gui": "XFCE"}
+    assert all("=" in line for line in text.splitlines())          # nothing else on stdout: the app reads every line
+    assert sh.spawned                                                # it really started it
+
+
+def test_connect_when_it_is_already_running_does_not_start_it_again(tmp_path):
+    sh = FakeSh()
+    d = make_deps(tmp_path, sh, banners=["RFB 003.008"])
+    install_distro(d)
+    mp.save_state(d.paths, dict(STATE))
+    mp.write_secret(d.paths, "abcd2345")
+    code, fields, text = run_connect(d)
+    assert code == 0 and fields["ready"] == "true" and sh.spawned == []
+    assert all("=" in line for line in text.splitlines())
+
+
+def test_connect_reports_a_desktop_that_does_not_come_up(tmp_path):
+    d = make_deps(tmp_path, FakeSh(), banners=[""], alive=lambda pid: False)
+    install_distro(d)
+    mp.save_state(d.paths, dict(STATE))
+    mp.write_secret(d.paths, "abcd2345")
+    code, fields, _ = run_connect(d)
+    assert code == 1 and fields["ready"] == "false" and fields["setup"] == "false" and "logs" in fields["error"]
+
+
+def test_connect_without_a_saved_password_asks_for_setup(tmp_path):
+    d = make_deps(tmp_path, FakeSh(), banners=["RFB 003.008"])
+    install_distro(d)
+    mp.save_state(d.paths, dict(STATE))
+    code, fields, _ = run_connect(d)
+    assert code == 1 and fields["setup"] == "true" and "password" in fields["error"]

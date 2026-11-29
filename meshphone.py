@@ -4,6 +4,7 @@
     meshphone setup       one-time: Linux distro + a desktop of your choice + VNC server + sound, all inside Termux
     meshphone gui         look at the desktop(s) in the distro: use the one found, delete it and install another, or pick one
     meshphone start       start the desktop in the background (the Mesh app will talk to 127.0.0.1:5901)
+    meshphone connect     for the Mesh app: start it if needed, print how to reach it (key=value lines)
     meshphone stop        stop it
     meshphone status      what is installed and what is running (--json for the app)
     meshphone secret      the one-time password the Mesh app needs for the desktop (--json, --new)
@@ -1007,6 +1008,32 @@ def do_start(d: Deps, args) -> int:
     return 1
 
 
+def do_connect(d: Deps, args) -> int:
+    """For the Mesh app: starts the desktop if it is not running and prints key=value lines (nothing else) about how to reach it.
+    ready=true host port secret size gui  |  ready=false error=... setup=true when nothing is set up yet."""
+    state = load_state(d.paths)
+
+    def lines(**fields) -> int:
+        for key, value in fields.items():
+            print(f"{key}={str(value).replace(chr(10), ' ')}")
+        return 0 if fields.get("ready") == "true" else 1
+
+    if not state.get("distro") or not state.get("gui"):
+        return lines(ready="false", setup="true", error=f"nothing is set up yet: run  {APP} setup")
+    quiet = Deps(d.sh, d.paths, d.asker, d.style, out=lambda _text: None, sleep=d.sleep, banner=d.banner, alive=d.alive, kill=d.kill, environ=d.environ)
+    try:
+        ok = start_desktop(quiet, state, wait=args.wait)
+    except Fail as e:
+        return lines(ready="false", setup="false", error=str(e))
+    secret = read_secret(d.paths)
+    if not ok:
+        return lines(ready="false", setup="false", error=f"the desktop did not answer in time (see  {APP} logs)")
+    if not secret:
+        return lines(ready="false", setup="true", error=f"no VNC password is saved: run  {APP} setup")
+    return lines(ready="true", host="127.0.0.1", port=PORT, secret=secret, size=state.get("size", DEFAULT_SIZE),
+                 gui=GUI_BY_KEY[state["gui"]].title if state.get("gui") in GUI_BY_KEY else state.get("gui", ""))
+
+
 def do_stop(d: Deps, args) -> int:
     state = load_state(d.paths)
     if not state.get("distro"):
@@ -1106,6 +1133,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--size", metavar="WxH")
     s.add_argument("--dpi", type=int)
     s.add_argument("--wait", type=float, default=45.0, help="seconds to wait for it to answer")
+    cn = sub.add_parser("connect", help="for the Mesh app: start the desktop if needed and print how to reach it (key=value lines)")
+    cn.add_argument("--wait", type=float, default=60.0, help="seconds to wait for it to answer")
     sub.add_parser("stop", help="stop the desktop")
     st = sub.add_parser("status", help="what is installed and running")
     st.add_argument("--json", action="store_true")
@@ -1119,7 +1148,7 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
-HANDLERS = {"setup": do_setup, "gui": do_setup, "start": do_start, "stop": do_stop, "status": do_status,
+HANDLERS = {"setup": do_setup, "gui": do_setup, "start": do_start, "connect": do_connect, "stop": do_stop, "status": do_status,
             "secret": do_secret, "logs": do_logs, "shell": do_shell}
 
 

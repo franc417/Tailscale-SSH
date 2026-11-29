@@ -8,6 +8,13 @@
     <!-- Only for scanning the pairing QR code; a phone without a camera can still paste the pairing info -->
     <uses-permission android:name="android.permission.CAMERA" />
     <uses-feature android:name="android.hardware.camera" android:required="false" />
+    <!-- Lets Mesh ask Termux to run commands (the Linux desktop on this phone is started that way). Android asks the person once. -->
+    <uses-permission android:name="com.termux.permission.RUN_COMMAND" />
+
+    <!-- Android 11+ hides other apps unless they are named: this is how Mesh can tell whether Termux is installed. -->
+    <queries>
+        <package android:name="com.termux" />
+    </queries>
 
     <!-- usesCleartextTraffic: Sunshine answers discovery and the first step of pairing (port 47989) over plain HTTP by
          design; the pairing exchange itself is encrypted with the PIN and everything after it uses pinned HTTPS. Android
@@ -49,6 +56,18 @@
             android:exported="false"
             android:configChanges="orientation|screenSize|keyboardHidden|screenLayout|smallestScreenSize"
             android:screenOrientation="sensorLandscape" />
+
+        <!-- The Linux desktop that runs on this phone (in Termux): landscape, full screen, shown through Mesh's own VNC viewer. -->
+        <activity
+            android:name=".PhoneDesktopActivity"
+            android:exported="false"
+            android:configChanges="orientation|screenSize|keyboardHidden|screenLayout|smallestScreenSize"
+            android:screenOrientation="sensorLandscape" />
+
+        <!-- Termux sends what a quiet command printed here; only Termux's pending intent can reach it. -->
+        <receiver
+            android:name=".TermuxResultReceiver"
+            android:exported="false" />
 
         <!-- Portrait: the input-only test bench (trackpad + keyboard, no video). -->
         <activity

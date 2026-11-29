@@ -107,8 +107,31 @@ class MainActivity : Activity() {
         renderList()
     }
 
+    /** The Linux desktop that runs on this phone itself (in Termux): one card above the computers. */
+    private fun phoneCard(): View {
+        val termux = TermuxBridge.installed(this)
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = Ui.box(this@MainActivity)
+            val p = Ui.dp(this@MainActivity, 16)
+            setPadding(p, p, p, p)
+            addView(Ui.text(this@MainActivity, "This phone", 17f, Ui.TEXT, bold = true))
+            addView(Ui.text(
+                this@MainActivity,
+                if (termux) "A Linux desktop that runs on this phone, in Termux" else "A Linux desktop that runs on this phone. Needs Termux.",
+                13f, Ui.MUTED,
+            ))
+            addView(Ui.gap(this@MainActivity, 12))
+            addView(Ui.button(this@MainActivity, "Open desktop") {
+                startActivity(Intent(this@MainActivity, PhoneDesktopActivity::class.java))
+            })
+        }
+    }
+
     private fun renderList() {
         listBox.removeAllViews()
+        listBox.addView(phoneCard())
+        listBox.addView(Ui.gap(this, 12))
         val computers = store.all()
         selectedId = AudioChoice.pickSelected(computers.map { it.id }, selectedId ?: AudioPrefs.selectedId(this))
         refreshAudio()

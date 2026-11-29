@@ -67,6 +67,17 @@ class FrameBuffer {
         true
     }
 
+    /** The whole picture (for a new bitmap that has nothing yet); also counts as having drawn everything, so nothing is dirty afterwards. */
+    fun readAll(consume: (pixels: IntArray, width: Int, height: Int) -> Unit): Boolean = synchronized(lock) {
+        if (w <= 0 || h <= 0) return false
+        consume(pixels, w, h)
+        dirtyLeft = 0
+        dirtyTop = 0
+        dirtyRight = 0
+        dirtyBottom = 0
+        true
+    }
+
     /** One pixel, for tests and for hit-testing; 0 outside the screen. */
     fun pixel(x: Int, y: Int): Int = synchronized(lock) { if (x in 0 until w && y in 0 until h) pixels[y * w + x] else 0 }
 

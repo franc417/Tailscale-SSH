@@ -10,8 +10,8 @@ Termux ── proot-distro ── Debian / Ubuntu / Fedora (or a container you a
                            └─ sound through Termux's PulseAudio, so it plays from the phone
 ```
 
-The Mesh app will show it through its own VNC viewer, so the trackpad, keyboard, zoom and pan are the ones you already
-have (that part is not built yet, see *What is not built yet*).
+The Mesh app shows it through its own VNC viewer, so the trackpad, keyboard, zoom and pan are the ones it already has (see
+*In the Mesh app* below).
 
 ## Install and set up (once)
 
@@ -51,6 +51,7 @@ delete what is there, and `--yes`.
 | `meshphone setup` | the one-time setup above; safe to run again (keeps the distro and the password) |
 | `meshphone gui` | only the desktop decision again: use it, or delete it and install another |
 | `meshphone start` | start the desktop in the background and wait until it answers (`--size 1920x864`, `--dpi 140`) |
+| `meshphone connect` | what the Mesh app calls: starts it if needed and prints `key=value` lines (`ready`, `host`, `port`, `secret`, `size`, `gui`) |
 | `meshphone stop` | stop it |
 | `meshphone secret` | the VNC password the Mesh app needs (`--json`, `--new` to change it) |
 | `meshphone logs` | what the VNC server and the desktop printed |
@@ -91,11 +92,34 @@ Termux's wake lock. None of this is verified on a specific phone yet.
 - **Not yet run on a phone.** `proot-distro` behaviour, Arch and Fedora package names, and the Android limits above are
   from documentation and need a real run: paste the output of `meshphone setup` and `meshphone logs` if anything fails.
 
+## In the Mesh app: the "This phone" card
+
+The top card of the Mesh app opens the desktop of this phone: landscape, full screen, with the same trackpad (Trackpad, Touch
+and Auto pointer modes), floating keyboard, pinch zoom, Pan, Select and Fit/Fill/Zoom as a computer's desktop. What happens:
+
+1. Mesh checks that **Termux** is installed and that Mesh may **run commands in Termux** (Android asks once).
+2. It asks Termux to run `meshphone connect`: that starts the desktop if it is not running and answers with the address and the
+   password (so nothing is typed). If `meshphone` is older, Mesh first runs `git pull` in the Termux clone and asks again.
+3. If nothing is set up yet, a button opens Termux and runs the one-time setup there (`pkg install`, clone, `meshphone setup`),
+   where you pick the Linux and the desktop. Come back to Mesh when it says it works.
+4. Mesh connects with its own VNC client to `127.0.0.1:5901`, and asks the desktop to take **the shape of your phone's screen**
+   (for example 1600x720), so nothing is letterboxed.
+5. **Stop desktop** in the top bar stops it (battery); Close leaves it running so opening again is instant.
+
+The sound is not Mesh's job: PulseAudio in Termux plays it from the phone, so this card has no sound choice and no *Input only*.
+
+If Termux refuses the command, the screen says so and gives the one line to paste into Termux (`allow-external-apps=true`), after
+which Termux must be closed and opened again.
+
+The VNC client (`android/mesh-core/.../vnc`) is plain Kotlin: RFB 3.3/3.7/3.8, password login, Raw and CopyRect pictures (cheap on
+127.0.0.1), the desktop-resize messages, keyboard and pointer. It is tested against a scripted server and, in CI and here, against
+a real TigerVNC (`Xtigervnc`): login, colours in the right channels, a resize, a wrong password.
+
 ## What is not built yet
 
-1. A **"This phone" card in the Mesh app** that asks Termux to run `meshphone start` (Termux's `RUN_COMMAND` intent) and
-   hands the VNC password over, so nothing is typed.
-2. The **VNC viewer inside Mesh**, reusing the trackpad, keyboard, zoom and pan; the desktop resized to the phone's shape
-   (VNC can resize the screen on the fly).
-3. **Start after a restart** (Termux:Boot) and keeping it alive.
-4. The card hides *Input only* and the sound choice: the sound is always the phone's.
+1. **Starting after a restart** without opening Mesh first (Termux:Boot); today the first tap on *Open desktop* starts it.
+2. Faster pictures (ZRLE) if Raw turns out too heavy for a busy desktop on the phone's CPU.
+3. Clipboard between Android and the desktop (the client already receives it).
+4. A native chooser for the distro and the desktop inside Mesh (today they are asked in Termux's setup).
+5. **None of the Mesh app part has run on a phone yet**: it compiles and its protocol is tested, but the screen, the permission
+   flow and Termux's answer have only been checked in CI. Tell me what you see.

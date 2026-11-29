@@ -155,6 +155,18 @@ class FrameBufferTest {
         assertEquals(listOf(1, 2, 1, 2), listOf(fb.pixel(0, 0), fb.pixel(1, 0), fb.pixel(0, 1), fb.pixel(1, 1)).map { (it shr 16) and 0xFF })
     }
 
+    @Test
+    fun `read all hands over the whole picture and clears what was changed`() {
+        val fb = FrameBuffer()
+        assertFalse(fb.readAll { _, _, _ -> })               // nothing yet
+        fb.resize(3, 2)
+        fb.putBgrx(1, 1, 1, 1, bgrx(Triple(9, 8, 7)))
+        var seen = ""
+        assertTrue(fb.readAll { px, w, h -> seen = "$w $h ${px.size} ${Integer.toHexString(px[4])}" })
+        assertEquals("3 2 6 ff090807", seen)
+        assertFalse(fb.drain { _, _, _, _, _, _ -> })       // everything was handed over
+    }
+
     @Test(expected = IllegalArgumentException::class)
     fun `an absurd size is refused`() {
         FrameBuffer().resize(20000, 20000)
