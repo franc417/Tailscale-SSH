@@ -52,6 +52,7 @@ delete what is there, and `--yes`.
 | `meshphone gui` | only the desktop decision again: use it, or delete it and install another |
 | `meshphone start` | start the desktop in the background and wait until it answers (`--size 1920x864`, `--dpi 140`) |
 | `meshphone connect` | what the Mesh app calls: starts it if needed and prints `key=value` lines (`ready`, `host`, `port`, `secret`, `size`, `gui`) |
+| `meshphone apps` | install programs in the distribution: `apps firefox`, `chromium` (Debian, not Ubuntu), `libreoffice`, `vlc`, `gimp`, `geany`, `terminal`; no names = a menu; `--list` |
 | `meshphone stop` | stop it |
 | `meshphone secret` | the VNC password the Mesh app needs (`--json`, `--new` to change it) |
 | `meshphone logs` | what the VNC server and the desktop printed |
@@ -66,6 +67,20 @@ delete what is there, and `--yes`.
 connected, and Termux cannot ask an app for its account, so the line shows the phone's own Tailscale address (100.x.y.z)
 instead, and the account name only when a `tailscale` command exists in Termux. The desktop on this phone itself does not
 need Tailscale (it only talks over 127.0.0.1); the line is there because Mesh reaches your computers through it.
+
+## The desktop itself
+
+- **Menus and apps:** the Applications / Places / System menu at the top and the clock appear. (On Ubuntu, MATE's panel was set to
+  a layout that needs an applet that is not installed, so the top panel stayed empty and no apps could be reached. `meshphone start`
+  now rewrites its start script every time and, once, resets that layout to MATE's plain one.)
+- **Browser, terminal, office:** `meshphone apps` (above). Google Chrome has no version for phone-class processors; Chromium and
+  Firefox are the same kind of browser. The Terminal is under Applications → System Tools.
+- **Background:** right-click the desktop → *Change Desktop Background*.
+- **Speed:** window effects (the compositor) are switched off, which is the biggest saving for a desktop the CPU has to draw.
+  In Mesh the **Quality** button sets the desktop's size (Fast 1280 / Balanced 1600 / Sharp 2000 / Native = every pixel of the
+  screen), and has a Compression switch (ZRLE on = far fewer bytes, off = raw pixels). The pointer is drawn by Mesh itself so it
+  follows the finger with no delay, and the bar shows `updates/s`, `KB/s` and the drawing time, so a slow desktop can be told from
+  a slow phone.
 
 ## Security
 

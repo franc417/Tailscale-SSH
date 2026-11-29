@@ -107,6 +107,30 @@ class RfbIntegrationTest {
             assertTrue("the orange screen never arrived", waitFor { client.frameBuffer.pixel(10, 10) == 0xFFFF8000.toInt() })
             assertTrue(waitFor { client.frameBuffer.pixel(799, 599) == 0xFFFF8000.toInt() })
 
+            // The server's pointer picture: a bare X server has none (it sends an empty one), a window manager sets the usual arrow.
+            assertTrue(client.updatesReceived > 0 && client.bytesReceived > 0)
+            val windowManager = if (have("marco")) ProcessBuilder("marco", "--display=:${server.display}", "--sm-disable").redirectErrorStream(true).redirectOutput(File(server.dir, "wm.log")).start() else null
+            try {
+                if (windowManager != null) {
+                    var x = 100
+                    // the server only learns the new arrow once the pointer has moved over the window manager's root window
+                    assertTrue("no pointer picture from a real window manager's cursor", waitFor(15_000) { client.pointer(x, 100, 0); x = if (x == 100) 300 else 100; Thread.sleep(100); client.cursor != null })
+                    val c = client.cursor!!
+                    assertTrue("pointer ${c.width}x${c.height}", c.width in 8..128 && c.height in 8..128)
+                    assertTrue(c.argb.any { (it ushr 24) == 0xFF } && c.argb.any { it == 0 })      // some pixels drawn, some see-through
+                }
+            } finally {
+                windowManager?.destroyForcibly()
+            }
+
+            // Compressed (ZRLE, the default) and raw both give the same picture.
+            client.setCompression(false)
+            assertEquals(0, ProcessBuilder("xsetroot", "-display", ":${server.display}", "-solid", "#102030").start().waitFor())
+            assertTrue("raw: the picture never changed", waitFor { client.frameBuffer.pixel(20, 20) == 0xFF102030.toInt() })
+            client.setCompression(true)
+            assertEquals(0, ProcessBuilder("xsetroot", "-display", ":${server.display}", "-solid", "#ff8000").start().waitFor())
+            assertTrue("zrle: the picture never changed", waitFor { client.frameBuffer.pixel(20, 20) == 0xFFFF8000.toInt() })
+
             // The desktop can be made the phone's shape.
             assertTrue("the server never said it can resize", waitFor { client.canResize })
             assertTrue(client.requestResize(640, 288))

@@ -9,6 +9,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -70,6 +71,7 @@ class PhoneDesktopActivity : Activity() {
     private lateinit var selectChip: TextView
     private lateinit var panChip: TextView
     private lateinit var viewChip: TextView
+    private lateinit var qualityChip: TextView
     private lateinit var controlBar: View
     private lateinit var chevron: ChevronView
     private var controlsExpanded = true
@@ -84,6 +86,10 @@ class PhoneDesktopActivity : Activity() {
     private var sink: VncInputSink? = null
     private var bridge: InputBridge? = null
     private var guiName = ""
+    private var quality = Quality.BALANCED
+    private var compression = true
+    private var lastUpdates = 0L
+    private var lastBytes = 0L
     private var resizeAsked = false
     private var generation = 0          // bumped whenever the screen (re)starts, so answers meant for an older run are ignored
     private var awaitingTermux = false
@@ -91,6 +97,16 @@ class PhoneDesktopActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        // Draw under the camera cut-out too: without this Android leaves a black strip beside it, and the desktop never fills the screen.
+        if (Build.VERSION.SDK_INT >= 28) {
+            val attrs = window.attributes
+            attrs.layoutInDisplayCutoutMode = if (Build.VERSION.SDK_INT >= 30) {
+                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+            } else {
+                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
+            window.attributes = attrs
+        }
         loadViewPrefs()
         setContentView(build())
         applyPointerMode(pointerMode)
@@ -118,6 +134,8 @@ class PhoneDesktopActivity : Activity() {
         }
         stage = FrameLayout(this)
         vncView = VncView(this)
+        vncView.cursorSource = { client?.cursor }
+        vncView.pointerSource = { sink?.position() ?: (0 to 0) }
         stage.addView(vncView, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT, Gravity.CENTER))
 
         // The trackpad needs to know where the picture is to turn a touch into a spot on the desktop.
@@ -127,7 +145,10 @@ class PhoneDesktopActivity : Activity() {
         trackpad = TrackpadView(this).apply {
             overlay = true
             absoluteEnabled = true      // VNC places the pointer by position, so Touch and Auto work
-            onEvent = { bridge?.handle(it) }
+            onEvent = {
+                bridge?.handle(it)
+                vncView.invalidate()      // the pointer is drawn by Mesh: move it now, do not wait for the desktop to answer
+            }
             viewGestures = object : TrackpadView.ViewGestures {
                 override fun onPinch(factor: Float, focusX: Float, focusY: Float) = zoomView(factor, focusX, focusY)
                 override fun onPan(dx: Float, dy: Float) = panView(dx, dy)
@@ -188,6 +209,9 @@ class PhoneDesktopActivity : Activity() {
         bar.addView(gap())
         viewChip = chip("View: " + viewLabel(viewMode)) { showViewPicker() }
         bar.addView(viewChip)
+        bar.addView(gap())
+        qualityChip = chip("Quality: " + quality.label) { showQualityPicker() }
+        bar.addView(qualityChip)
         bar.addView(gap())
         bar.addView(chip("Keyboard") { setKeyboardVisible(keyboardBox.visibility != View.VISIBLE) })
         return bar
@@ -466,7 +490,7 @@ class PhoneDesktopActivity : Activity() {
     override fun onStop() {
         generation++
         awaitingTermux = false
-        handler.removeCallbacksAndMessages(null)
+        handler.removeCallbacksAndMessages(null)      // also ends the once-a-second statistics
         TermuxBridge.forget()
         disconnect()
         super.onStop()
@@ -629,6 +653,10 @@ class PhoneDesktopActivity : Activity() {
                 if (!resizeAsked && c.canResize) handler.post { if (current()) makePhoneShaped(c) }
             }
 
+            override fun onCursor() {
+                vncView.pictureChanged()
+            }
+
             override fun onResized(width: Int, height: Int) {
                 handler.post {
                     if (!current()) return@post
@@ -659,9 +687,12 @@ class PhoneDesktopActivity : Activity() {
                 }
             }
         }
-        val c = RfbClient(reply.host, reply.port, reply.secret, listener)
+        val c = RfbClient(reply.host, reply.port, reply.secret, listener, useCompression = compression)
         self = c
         client = c
+        lastUpdates = 0
+        lastBytes = 0
+        handler.postDelayed(statsTick, STATS_MS)
         val s = VncInputSink(c) { pointerSpeed() }
         sink = s
         bridge = InputBridge(s)
@@ -673,9 +704,33 @@ class PhoneDesktopActivity : Activity() {
     private fun makePhoneShaped(c: RfbClient) {
         if (resizeAsked) return
         resizeAsked = true
+        applyQuality(c)
+    }
+
+    private fun applyQuality(c: RfbClient) {
         val (sw, sh) = realScreenSize()
-        val want = PhoneDesktopSize.forScreen(sw, sh) ?: return
+        val longSide = quality.longSide ?: minOf(maxOf(sw, sh), Quality.NATIVE_CAP)
+        val want = PhoneDesktopSize.forScreen(sw, sh, longSide) ?: return
         if (want.first != c.width || want.second != c.height) c.requestResize(want.first, want.second)
+    }
+
+    /** Once a second: how many picture updates and bytes came, and how long drawing takes, so a slow desktop can be told from a slow phone. */
+    private val statsTick = object : Runnable {
+        override fun run() {
+            val c = client ?: return
+            val updates = c.updatesReceived
+            val bytes = c.bytesReceived
+            val fps = ((updates - lastUpdates) * 1000L / STATS_MS).toInt()
+            val kb = ((bytes - lastBytes) * 1000L / STATS_MS / 1024).toInt()
+            lastUpdates = updates
+            lastBytes = bytes
+            if (statusChip.visibility == View.VISIBLE) {
+                statusChip.text = listOfNotNull(
+                    guiName.ifEmpty { null }, "${c.width}x${c.height}", "$fps/s", "$kb KB/s", "draw ${"%.1f".format(vncView.lastDrawMs)} ms",
+                ).joinToString(" \u00B7 ")
+            }
+            handler.postDelayed(this, STATS_MS)
+        }
     }
 
     private fun stopDesktop() {
@@ -689,6 +744,8 @@ class PhoneDesktopActivity : Activity() {
     private fun loadViewPrefs() {
         pointerMode = runCatching { PointerMode.valueOf(viewPrefs.getString("pointer", null) ?: "") }.getOrDefault(PointerMode.TRACKPAD)
         viewMode = ViewMode.parse(viewPrefs.getString("view", null))
+        quality = Quality.parse(viewPrefs.getString("quality", null))
+        compression = viewPrefs.getBoolean("compression", true)
     }
 
     private fun pointerLabel(mode: PointerMode) = when (mode) {
@@ -722,6 +779,28 @@ class PhoneDesktopActivity : Activity() {
             .setSingleChoiceItems(names, modes.indexOf(pointerMode)) { dialog, which ->
                 dialog.dismiss()
                 applyPointerMode(modes[which])
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun showQualityPicker() {
+        val all = Quality.values()
+        val names = all.map { it.description }.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle("Quality")
+            .setSingleChoiceItems(names, all.indexOf(quality)) { dialog, which ->
+                dialog.dismiss()
+                quality = all[which]
+                viewPrefs.edit().putString("quality", quality.name).apply()
+                qualityChip.text = "Quality: " + quality.label
+                client?.let { applyQuality(it) }
+            }
+            .setNeutralButton(if (compression) "Compression: on (turn off)" else "Compression: off (turn on)") { _, _ ->
+                compression = !compression
+                viewPrefs.edit().putBoolean("compression", compression).apply()
+                client?.setCompression(compression)
+                Toast.makeText(this, if (compression) "Compression on" else "Compression off", Toast.LENGTH_SHORT).show()
             }
             .setNegativeButton("Cancel", null)
             .show()
@@ -763,5 +842,19 @@ class PhoneDesktopActivity : Activity() {
         private const val REQUEST_RUN_COMMAND = 41
         private const val TERMUX_TIMEOUT_MS = 90_000L
         private const val POINTER_GAIN = 1.3f
+        private const val STATS_MS = 1000L
+    }
+
+    /** How big the desktop is made: smaller is faster, bigger is sharper (the text is drawn at the screen's own pixels). */
+    private enum class Quality(val label: String, val longSide: Int?, val description: String) {
+        FAST("Fast", 1280, "Fast: 1280 pixels wide. Smoothest, softer text"),
+        BALANCED("Balanced", 1600, "Balanced: 1600 pixels wide"),
+        SHARP("Sharp", 2000, "Sharp: 2000 pixels wide"),
+        NATIVE("Native", null, "Native: every pixel of this screen. Sharpest, needs the most from the phone");
+
+        companion object {
+            const val NATIVE_CAP = 2560
+            fun parse(name: String?): Quality = values().firstOrNull { it.name == name } ?: BALANCED
+        }
     }
 }

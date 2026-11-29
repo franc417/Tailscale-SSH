@@ -875,3 +875,111 @@ def test_connect_without_a_saved_password_asks_for_setup(tmp_path):
     mp.save_state(d.paths, dict(STATE))
     code, fields, _ = run_connect(d)
     assert code == 1 and fields["setup"] == "true" and "password" in fields["error"]
+
+
+# ---------------------------------------------------------------- apps
+
+def apps_deps(tmp_path, probe_lines, answers=()):
+    sh = FakeSh(probe("pm=apt-get", *probe_lines))
+    d = make_deps(tmp_path, sh, answers=list(answers))
+    install_distro(d)
+    mp.save_state(d.paths, dict(STATE, pm="apt"))
+    return d, sh
+
+
+class AppsArgs:
+    def __init__(self, names=(), list=False):
+        self.names = list_(names)
+        self.list = list
+
+
+def list_(x):
+    return [i for i in x]
+
+
+def test_firefox_on_ubuntu_comes_from_mozillas_package_source(tmp_path):
+    d, sh = apps_deps(tmp_path, ["os=ubuntu"])
+    assert mp.do_apps(d, AppsArgs(["firefox"])) == 0
+    scripts = sh.scripts()
+    ppa = next(i for i, s in enumerate(scripts) if "ppa:mozillateam/ppa" in s)
+    install = next(i for i, s in enumerate(scripts) if "apt-get install -y firefox" in s and "software-properties" not in s)
+    assert ppa < install                                          # the package source first: Ubuntu's own firefox is a snap
+    assert "Pin-Priority: 1001" in scripts[ppa]
+
+
+def test_firefox_on_debian_is_the_normal_package(tmp_path):
+    d, sh = apps_deps(tmp_path, ["os=debian"])
+    mp.do_apps(d, AppsArgs(["firefox"]))
+    assert not any("mozillateam" in s for s in sh.scripts())
+
+
+def test_chromium_is_refused_on_ubuntu_and_installed_without_its_sandbox_on_debian(tmp_path):
+    d, sh = apps_deps(tmp_path, ["os=ubuntu"])
+    assert mp.do_apps(d, AppsArgs(["chromium"])) == 1
+    assert any("snap" in line for line in d.lines) and not any("apt-get install -y chromium" in s for s in sh.scripts())
+    d, sh = apps_deps(tmp_path / "deb", ["os=debian"])
+    assert mp.do_apps(d, AppsArgs(["chromium"])) == 0
+    assert any("apt-get install -y chromium" in s for s in sh.scripts())
+    assert any("--no-sandbox" in s for s in sh.scripts())
+
+
+def test_the_terminal_app_is_the_one_of_the_current_desktop(tmp_path):
+    d, sh = apps_deps(tmp_path, ["os=ubuntu"])
+    mp.do_apps(d, AppsArgs(["terminal"]))
+    assert any("apt-get install -y xfce4-terminal" in s for s in sh.scripts())       # STATE says XFCE
+    assert not any("mate-terminal" in s for s in sh.scripts())
+
+
+def test_apps_menu_takes_several_numbers_and_leaves_out_what_is_not_available(tmp_path):
+    d, sh = apps_deps(tmp_path, ["os=ubuntu"], answers=["1 2"])
+    assert mp.do_apps(d, AppsArgs()) == 0
+    menu = "\n".join(d.lines)
+    assert "Firefox" in menu and "LibreOffice" in menu and "Chromium" not in menu         # Chromium cannot be had on Ubuntu
+    assert any("libreoffice-writer" in s for s in sh.scripts()) and any("firefox" in s for s in sh.scripts())
+
+
+def test_apps_list_says_what_is_possible(tmp_path):
+    d, _ = apps_deps(tmp_path, ["os=ubuntu"])
+    assert mp.do_apps(d, AppsArgs(list=True)) == 0
+    text = "\n".join(d.lines)
+    assert "firefox" in text and "not here" in text
+
+
+def test_apps_needs_a_setup_and_known_names(tmp_path):
+    with pytest.raises(mp.Fail):
+        mp.do_apps(make_deps(tmp_path), AppsArgs(["firefox"]))
+    d, _ = apps_deps(tmp_path / "x", ["os=debian"])
+    with pytest.raises(mp.Fail):
+        mp.do_apps(d, AppsArgs(["notepad"]))
+
+
+def test_choose_many_parses_numbers():
+    a, _ = asker("2, 1 2")
+    assert a.choose_many("Which?", [("a", ""), ("b", ""), ("c", "")]) == [0, 1]
+    a, _ = asker("")
+    assert a.choose_many("Which?", [("a", "")]) == []
+    a, out = asker("9", "1")
+    assert a.choose_many("Which?", [("a", "")]) == [0] and any("1 to 1" in line for line in out)
+    with pytest.raises(mp.Fail):
+        asker(interactive=False)[0].choose_many("Which?", [("a", "")])
+
+
+def test_the_session_script_for_mate_fixes_the_panel_once_and_turns_effects_off():
+    text = mp.session_script("1600x720", 120, "mate-session", "mate")
+    assert "gsettings reset-recursively org.mate.panel" in text and "panel-v2" in text           # only once
+    assert "default-layout default" in text and "compositing-manager false" in text
+    assert 'dbus-launch --exit-with-session sh "$0" desktop' in text
+    assert "xfwm4" not in text
+    assert "use_compositing" in mp.session_script("1600x720", 120, "startxfce4", "xfce")
+    assert "gsettings" not in mp.session_script("1600x720", 120, "startlxqt", "lxqt")
+    for gui in ("mate", "xfce", "lxqt", "openbox", ""):
+        assert subprocess.run(["sh", "-n", "-c", mp.session_script("1600x720", 120, "x", gui)]).returncode == 0
+
+
+def test_start_writes_the_start_script_again_so_updates_reach_an_existing_desktop(tmp_path):
+    sh = FakeSh()
+    d = make_deps(tmp_path, sh, banners=["", "RFB 003.008"], alive=lambda pid: True)
+    install_distro(d)
+    mp.start_desktop(d, dict(STATE, gui="mate", session="mate-session"))
+    writes = [i for a, i in sh.calls if a[-1] == mp.write_session_script_command()]
+    assert writes and "org.mate.panel" in writes[0]

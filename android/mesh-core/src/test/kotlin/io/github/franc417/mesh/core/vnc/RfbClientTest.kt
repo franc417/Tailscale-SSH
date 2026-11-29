@@ -120,10 +120,10 @@ class RfbClientTest {
             assertNotNull(events.frames.poll(5, TimeUnit.SECONDS))
             // pixel format: 32 bits, depth 24, little endian, true colour, 255/255/255, shifts 16/8/0
             assertArrayEquals(byteArrayOf(0, 0, 0, 0, 32, 24, 0, 1, 0, 255.toByte(), 0, 255.toByte(), 0, 255.toByte(), 16, 8, 0, 0, 0, 0), setup[0])
-            // encodings: extended desktop size, desktop size, copy rect, raw
+            // encodings: see below
             val enc = java.nio.ByteBuffer.wrap(setup[1])
-            assertEquals(2, enc.get().toInt()); enc.get(); assertEquals(4, enc.short.toInt())
-            assertEquals(listOf(-308, -223, 1, 0), List(4) { enc.int })
+            assertEquals(2, enc.get().toInt()); enc.get(); assertEquals(6, enc.short.toInt())
+            assertEquals(listOf(-239, -308, -223, 16, 1, 0), List(6) { enc.int })   // pointer picture, desktop size x2, ZRLE, copy rect, raw
             assertArrayEquals(byteArrayOf(3, 0, 0, 0, 0, 0, 0, 4, 0, 2), setup[2])               // whole screen, not incremental
             assertArrayEquals(byteArrayOf(3, 1, 0, 0, 0, 0, 0, 4, 0, 2), seen.poll(5, TimeUnit.SECONDS))   // then only changes
             assertEquals(0xFFFF0000.toInt(), client.frameBuffer.pixel(1, 0))          // bytes 0,0,255 = blue 0, green 0, red 255
@@ -182,7 +182,7 @@ class RfbClientTest {
             o.writeInt(0); o.flush()                       // 3.8 sends a result even for "none"
             assertEquals(1, i.readUnsignedByte())
             o.writeShort(2); o.writeShort(2); o.write(ByteArray(16)); o.writeInt(0); o.flush()
-            i.bytes(20 + 4 + 16 + 10)
+            i.bytes(20 + 4 + 24 + 10)
         }.use { server ->
             RfbClient("127.0.0.1", server.port, "", events).start()
             assertEquals("2x2 ", events.connected.poll(5, TimeUnit.SECONDS))
@@ -200,7 +200,7 @@ class RfbClientTest {
             o.writeInt(0); o.flush()
             assertEquals(1, i.readUnsignedByte())
             o.writeShort(3); o.writeShort(3); o.write(ByteArray(16)); o.writeInt(0); o.flush()
-            i.bytes(20 + 4 + 16 + 10)
+            i.bytes(20 + 4 + 24 + 10)
         }.use { server ->
             RfbClient("127.0.0.1", server.port, "pw", events).start()
             assertEquals("3x3 ", events.connected.poll(5, TimeUnit.SECONDS))
@@ -209,6 +209,7 @@ class RfbClientTest {
 
     @Test
     fun `copy rect moves pixels and a desktop size message changes the size`() {
+        val checked = CountDownLatch(1)
         val events = Events()
         val setup = mutableListOf<ByteArray>()
         Server { i, o ->
@@ -216,6 +217,7 @@ class RfbClientTest {
             o.update({ rect(0, 0, 2, 1, 0); write(byteArrayOf(0, 0, 100, 0, 0, 0, 50, 0)) },    // two pixels: red 100, then red 50
                 { rect(2, 0, 2, 1, 1); writeShort(0); writeShort(0) })
             i.bytes(10)
+            checked.await(5, TimeUnit.SECONDS)                 // the size change wipes the picture: wait until the test has looked at it
             o.update({ rect(0, 0, 6, 3, -223) })
             i.bytes(10)
         }.use { server ->
@@ -223,7 +225,9 @@ class RfbClientTest {
             client.start()
             events.connected.poll(5, TimeUnit.SECONDS)
             assertNotNull(events.frames.poll(5, TimeUnit.SECONDS))
-            assertEquals(listOf(100, 50, 100, 50), (0..3).map { (client.frameBuffer.pixel(it, 0) shr 16) and 0xFF })
+            val seen = (0..3).map { (client.frameBuffer.pixel(it, 0) shr 16) and 0xFF }
+            checked.countDown()
+            assertEquals(listOf(100, 50, 100, 50), seen)
             assertEquals("6x3", events.resized.poll(5, TimeUnit.SECONDS))
             assertEquals(6, client.frameBuffer.width)
             assertEquals(3, client.frameBuffer.height)
@@ -436,6 +440,115 @@ class RfbClientTest {
             RfbClient("127.0.0.1", server.port, "p", events).start()
             assertTrue(done.await(5, TimeUnit.SECONDS))
             assertEquals(RfbClient.Closed.LOST, events.closed.poll(5, TimeUnit.SECONDS)?.first)
+        }
+    }
+
+    @Test
+    fun `a zrle rectangle is inflated and drawn and the stream goes on across rectangles`() {
+        val events = Events()
+        val setup = mutableListOf<ByteArray>()
+        val deflater = java.util.zip.Deflater()          // ONE stream for the whole connection, like a real server
+        fun zrle(vararg tiles: ByteArray): ByteArray {
+            val plain = tiles.fold(ByteArray(0)) { a, b -> a + b }
+            deflater.setInput(plain)
+            val out = ByteArray(plain.size + 64)
+            val n = deflater.deflate(out, 0, out.size, java.util.zip.Deflater.SYNC_FLUSH)
+            return out.copyOf(n)
+        }
+        val solidRed = byteArrayOf(1, 0, 0, 255.toByte())                   // sub-encoding 1: one colour (blue 0, green 0, red 255)
+        val solidBlue = byteArrayOf(1, 255.toByte(), 0, 0)
+        Server { i, o ->
+            handshake(i, o, "p", 4, 2, setup)
+            val first = zrle(solidRed)
+            o.update({ rect(0, 0, 4, 2, 16); writeInt(first.size); write(first) })
+            val second = zrle(solidBlue)                                    // the next rectangle continues the same zlib stream
+            o.update({ rect(1, 1, 2, 1, 16); writeInt(second.size); write(second) })
+            i.message(); i.message()
+            runCatching { i.readUnsignedByte() }
+        }.use { server ->
+            val client = RfbClient("127.0.0.1", server.port, "p", events)
+            client.start()
+            events.connected.poll(5, TimeUnit.SECONDS)
+            assertNotNull(events.frames.poll(5, TimeUnit.SECONDS))
+            assertNotNull(events.frames.poll(5, TimeUnit.SECONDS))
+            assertEquals(0xFFFF0000.toInt(), client.frameBuffer.pixel(0, 0))
+            assertEquals(0xFFFF0000.toInt(), client.frameBuffer.pixel(3, 1))
+            assertEquals(0xFF0000FF.toInt(), client.frameBuffer.pixel(1, 1))
+            assertEquals(0xFF0000FF.toInt(), client.frameBuffer.pixel(2, 1))
+            assertEquals(0xFFFF0000.toInt(), client.frameBuffer.pixel(0, 1))
+            assertEquals(2L, client.updatesReceived)
+            assertTrue(client.bytesReceived > 0)
+            client.close()
+        }
+    }
+
+    @Test
+    fun `a broken zrle rectangle ends the connection with a reason`() {
+        val events = Events()
+        val setup = mutableListOf<ByteArray>()
+        Server { i, o ->
+            handshake(i, o, "p", 4, 2, setup)
+            val garbage = byteArrayOf(1, 2, 3, 4, 5, 6)
+            o.update({ rect(0, 0, 4, 2, 16); writeInt(garbage.size); write(garbage) })
+            Thread.sleep(200)
+        }.use { server ->
+            RfbClient("127.0.0.1", server.port, "p", events).start()
+            val (reason, detail) = events.closed.poll(5, TimeUnit.SECONDS)!!
+            assertEquals(RfbClient.Closed.UNSUPPORTED, reason)
+            assertTrue(detail, detail.contains("compressed picture"))
+        }
+    }
+
+    @Test
+    fun `the pointer picture is kept and its hidden pixels are transparent`() {
+        val events = Events()
+        val setup = mutableListOf<ByteArray>()
+        Server { i, o ->
+            handshake(i, o, "p", 8, 8, setup)
+            // 2 x 2 pointer, active point (1, 0); pixels red, green / blue, white (bytes B G R X); mask: row 0 both drawn, row 1 only the first
+            val pixels = byteArrayOf(0, 0, 255.toByte(), 0, 0, 255.toByte(), 0, 0, 255.toByte(), 0, 0, 0, 255.toByte(), 255.toByte(), 255.toByte(), 0)
+            val mask = byteArrayOf(0b1100_0000.toByte(), 0b1000_0000.toByte())
+            o.update({ rect(1, 0, 2, 2, -239); write(pixels); write(mask) })
+            i.message()
+            runCatching { i.readUnsignedByte() }
+        }.use { server ->
+            val client = RfbClient("127.0.0.1", server.port, "p", events)
+            client.start()
+            events.connected.poll(5, TimeUnit.SECONDS)
+            assertNotNull(events.frames.poll(5, TimeUnit.SECONDS))
+            val c = client.cursor!!
+            assertEquals(2, c.width); assertEquals(2, c.height); assertEquals(1, c.hotX); assertEquals(0, c.hotY)
+            assertEquals(listOf(0xFFFF0000.toInt(), 0xFF00FF00.toInt(), 0xFF0000FF.toInt(), 0), c.argb.toList())    // the 4th pixel is masked out
+            client.close()
+        }
+    }
+
+    @Test
+    fun `compression can be switched off while connected`() {
+        val events = Events()
+        val setup = mutableListOf<ByteArray>()
+        val seen = LinkedBlockingQueue<ByteArray>()
+        Server { i, o ->
+            handshake(i, o, "p", 8, 8, setup)
+            while (true) {
+                val type = i.readUnsignedByte()
+                if (type == 2) {                                   // SetEncodings
+                    val head = i.bytes(3)
+                    val count = ((head[1].toInt() and 0xFF) shl 8) or (head[2].toInt() and 0xFF)
+                    seen.add(i.bytes(4 * count))
+                    break
+                }
+                i.bytes(when (type) { 3 -> 9; 4 -> 7; 5 -> 5; else -> throw AssertionError("unexpected client message $type") })
+            }
+            runCatching { i.readUnsignedByte() }
+        }.use { server ->
+            val client = RfbClient("127.0.0.1", server.port, "p", events)
+            client.start()
+            events.connected.poll(5, TimeUnit.SECONDS)
+            client.setCompression(false)
+            val enc = java.nio.ByteBuffer.wrap(seen.poll(5, TimeUnit.SECONDS)!!)
+            assertEquals(listOf(-239, -308, -223, 1, 0), List(5) { enc.int })        // no ZRLE any more
+            client.close()
         }
     }
 }

@@ -44,6 +44,14 @@ class FrameBuffer {
         true
     }
 
+    /** Stores a rectangle of ready ARGB pixels (row after row, [rw] wide). False if it does not fit the screen. */
+    fun putArgb(x: Int, y: Int, rw: Int, rh: Int, argb: IntArray): Boolean = synchronized(lock) {
+        if (!fits(x, y, rw, rh) || argb.size < rw * rh) return false
+        for (row in 0 until rh) System.arraycopy(argb, row * rw, pixels, (y + row) * w + x, rw)
+        markDirty(x, y, x + rw, y + rh)
+        true
+    }
+
     /** Copies the rectangle at ([sx], [sy]) to ([x], [y]) (the server scrolled or moved a window). Overlap is fine. */
     fun copyRect(sx: Int, sy: Int, x: Int, y: Int, rw: Int, rh: Int): Boolean = synchronized(lock) {
         if (!fits(sx, sy, rw, rh) || !fits(x, y, rw, rh)) return false

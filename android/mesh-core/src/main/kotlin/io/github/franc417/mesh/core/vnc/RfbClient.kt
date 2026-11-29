@@ -20,6 +20,9 @@ interface RfbListener {
 
     fun onClipboard(text: String) {}
 
+    /** The pointer's picture changed (read [RfbClient.cursor]). */
+    fun onCursor() {}
+
     /** The connection is over; [detail] says why in words a person can read. */
     fun onClosed(reason: RfbClient.Closed, detail: String)
 }
@@ -45,6 +48,7 @@ class RfbClient(
     private val password: String,
     private val listener: RfbListener,
     private val connectTimeoutMs: Int = 4000,
+    useCompression: Boolean = true,
 ) : VncOutput {
     enum class Closed { BY_US, CONNECT_FAILED, AUTH_FAILED, UNSUPPORTED, LOST }
 
@@ -52,6 +56,19 @@ class RfbClient(
 
     @Volatile var serverName: String = ""
         private set
+
+    /** The mouse pointer's picture, which Mesh draws itself at the finger's position (so it never waits for the server); null = hidden. */
+    @Volatile var cursor: CursorImage? = null
+        private set
+
+    /** Picture updates and bytes received so far: the screen turns the change per second into "frames per second" and "KB per second". */
+    @Volatile var updatesReceived: Long = 0
+        private set
+    @Volatile var bytesReceived: Long = 0
+        private set
+
+    @Volatile private var compression = useCompression
+    private val zrle = ZrleDecoder()
 
     /** True once the server has said it can change the desktop size ([requestResize]). */
     @Volatile var canResize: Boolean = false
@@ -128,6 +145,26 @@ class RfbClient(
         val b = ByteBuffer.allocate(8)
         b.put(4).put(if (down) 1 else 0).putShort(0).putInt(keysym)
         send(b.array())
+    }
+
+    /** Switches the compressed picture format (ZRLE) on or off while connected. Off = raw pixels, no work for the server, many more bytes. */
+    fun setCompression(on: Boolean) {
+        compression = on
+        send(encodingsMessage())
+    }
+
+    private fun encodingsMessage(): ByteArray {
+        val encodings = ArrayList<Int>()
+        encodings.add(ENC_CURSOR)
+        encodings.add(ENC_EXTENDED_DESKTOP_SIZE)
+        encodings.add(ENC_DESKTOP_SIZE)
+        if (compression) encodings.add(ENC_ZRLE)
+        encodings.add(ENC_COPY_RECT)
+        encodings.add(ENC_RAW)
+        val e = ByteBuffer.allocate(4 + 4 * encodings.size)
+        e.put(2).put(0).putShort(encodings.size.toShort())
+        encodings.forEach { e.putInt(it) }
+        return e.array()
     }
 
     fun cutText(text: String) {
@@ -214,7 +251,11 @@ class RfbClient(
             } catch (e: IOException) {
                 if (closing) return finish(Closed.BY_US, "") else throw RfbException("Nothing answers at $host:$port: ${e.message ?: "connection refused"}", Closed.CONNECT_FAILED)
             }
-            val input = DataInputStream(BufferedInputStream(s.getInputStream(), 1 shl 16))
+            val counted = object : java.io.FilterInputStream(s.getInputStream()) {
+                override fun read(): Int = super.read().also { if (it >= 0) bytesReceived++ }
+                override fun read(b: ByteArray, off: Int, len: Int): Int = super.read(b, off, len).also { if (it > 0) bytesReceived += it }
+            }
+            val input = DataInputStream(BufferedInputStream(counted, 1 shl 16))
             val output = BufferedOutputStream(s.getOutputStream(), 1 shl 14)
             val w = Thread({ writeLoop(output) }, "mesh-vnc-write")
             w.isDaemon = true
@@ -222,6 +263,7 @@ class RfbClient(
             w.start()
             handshake(input)
             readLoop(input)
+            finish(Closed.BY_US, "")           // the loop only ends by itself when close() was called
         } catch (e: RfbException) {
             finish(if (closing) Closed.BY_US else e.reason, e.message ?: "")
         } catch (e: IOException) {
@@ -235,9 +277,13 @@ class RfbClient(
             } finally {
                 queueLock.unlock()
             }
-            try {
-                s.close()
-            } catch (_: IOException) {
+            // On a deliberate close() the writer still has to send what was queued (a key release, a mouse button up); it closes the socket
+            // itself when it is done (or the close() timer does). Any other end of the connection closes it now.
+            if (!closing || writer == null) {
+                try {
+                    s.close()
+                } catch (_: IOException) {
+                }
             }
         }
     }
@@ -316,11 +362,7 @@ class RfbClient(
 
         // 32 bits per pixel, little endian, red<<16 | green<<8 | blue: a pixel is the bytes B, G, R, unused.
         send(byteArrayOf(0, 0, 0, 0, 32, 24, 0, 1, 0, 255.toByte(), 0, 255.toByte(), 0, 255.toByte(), 16, 8, 0, 0, 0, 0))
-        val encodings = intArrayOf(ENC_EXTENDED_DESKTOP_SIZE, ENC_DESKTOP_SIZE, ENC_COPY_RECT, ENC_RAW)
-        val e = ByteBuffer.allocate(4 + 4 * encodings.size)
-        e.put(2).put(0).putShort(encodings.size.toShort())
-        encodings.forEach { e.putInt(it) }
-        send(e.array())
+        send(encodingsMessage())
         requestUpdate(incremental = false)
         listener.onConnected(width, height, serverName)
     }
@@ -387,6 +429,29 @@ class RfbClient(
                     val sy = input.readUnsignedShort()
                     if (!frameBuffer.copyRect(sx, sy, x, y, w, h)) throw RfbException("The server moved a part of the picture outside the desktop.", Closed.UNSUPPORTED)
                 }
+                ENC_ZRLE -> {
+                    val length = input.readInt()
+                    if (length < 0 || length > MAX_RECT_BYTES) throw RfbException("The server sent a picture part that is too big.", Closed.UNSUPPORTED)
+                    if (raw.size < length) raw = ByteArray(length)
+                    input.readFully(raw, 0, length)
+                    try {
+                        val decoded = zrle.decode(raw, length, w, h)
+                        if (!frameBuffer.putArgb(x, y, w, h, decoded)) throw RfbException("The server drew outside the desktop.", Closed.UNSUPPORTED)
+                    } catch (e: ZrleDecoder.Bad) {
+                        throw RfbException("The server's compressed picture could not be read: ${e.message}", Closed.UNSUPPORTED)
+                    }
+                }
+                ENC_CURSOR -> {
+                    // x, y = the active point; the picture is w*h pixels in our format, then a bit mask of the pixels that are drawn
+                    val maskBytes = ((w + 7) / 8) * h
+                    if (w.toLong() * h * 4 + maskBytes > MAX_CURSOR_BYTES) throw RfbException("The server sent a pointer picture that is too big.", Closed.UNSUPPORTED)
+                    val pixelBytes = ByteArray(w * h * 4)
+                    input.readFully(pixelBytes)
+                    val mask = ByteArray(maskBytes)
+                    input.readFully(mask)
+                    cursor = if (w == 0 || h == 0) null else buildCursor(x, y, w, h, pixelBytes, mask)
+                    listener.onCursor()
+                }
                 ENC_DESKTOP_SIZE -> resized(w, h)
                 ENC_EXTENDED_DESKTOP_SIZE -> {
                     val count = input.readUnsignedByte()
@@ -405,8 +470,23 @@ class RfbClient(
                 else -> throw RfbException("The server used a picture format Mesh does not know ($encoding).", Closed.UNSUPPORTED)
             }
         }
+        updatesReceived++
         listener.onFrame()
         requestUpdate(incremental = true)
+    }
+
+    private fun buildCursor(hotX: Int, hotY: Int, w: Int, h: Int, pixelBytes: ByteArray, mask: ByteArray): CursorImage {
+        val argb = IntArray(w * h)
+        val rowBytes = (w + 7) / 8
+        for (row in 0 until h) {
+            for (col in 0 until w) {
+                val visible = (mask[row * rowBytes + col / 8].toInt() shr (7 - col % 8)) and 1 != 0
+                if (!visible) continue
+                val i = (row * w + col) * 4
+                argb[row * w + col] = 0xFF000000.toInt() or ((pixelBytes[i + 2].toInt() and 0xFF) shl 16) or ((pixelBytes[i + 1].toInt() and 0xFF) shl 8) or (pixelBytes[i].toInt() and 0xFF)
+            }
+        }
+        return CursorImage(w, h, hotX, hotY, argb)
     }
 
     private fun resized(w: Int, h: Int) {
@@ -434,11 +514,14 @@ class RfbClient(
     companion object {
         const val ENC_RAW = 0
         const val ENC_COPY_RECT = 1
+        const val ENC_ZRLE = 16
+        const val ENC_CURSOR = -239
         const val ENC_DESKTOP_SIZE = -223
         const val ENC_EXTENDED_DESKTOP_SIZE = -308
         private const val MAX_QUEUED = 20_000
         private const val CLOSE_GRACE_MS = 1_000L
         private const val MAX_RECT_BYTES = 64 * 1024 * 1024
+        private const val MAX_CURSOR_BYTES = 4L * 1024 * 1024
         private const val MAX_CLIPBOARD = 262_144
         private const val MAX_SKIP = 64L * 1024 * 1024
     }

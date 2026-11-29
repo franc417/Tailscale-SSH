@@ -29,6 +29,13 @@ class VncInputSink(private val out: VncOutput, private val speed: () -> Float = 
         y = y.coerceIn(0f, (out.height - 1).coerceAtLeast(0).toFloat())
     }
 
+    /** Where the pointer is on the desktop (the middle until it has been moved), for drawing the pointer without waiting for the server. */
+    @Synchronized
+    fun position(): Pair<Int, Int> {
+        place()
+        return x.toInt() to y.toInt()
+    }
+
     private fun send(mask: Int = buttons) = out.pointer(x.toInt(), y.toInt(), mask)
 
     @Synchronized

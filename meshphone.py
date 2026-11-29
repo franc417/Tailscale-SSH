@@ -5,6 +5,7 @@
     meshphone gui         look at the desktop(s) in the distro: use the one found, delete it and install another, or pick one
     meshphone start       start the desktop in the background (the Mesh app will talk to 127.0.0.1:5901)
     meshphone connect     for the Mesh app: start it if needed, print how to reach it (key=value lines)
+    meshphone apps        install programs: a browser (Firefox, Chromium), LibreOffice, VLC, GIMP, an editor ...
     meshphone stop        stop it
     meshphone status      what is installed and what is running (--json for the app)
     meshphone secret      the one-time password the Mesh app needs for the desktop (--json, --new)
@@ -311,6 +312,26 @@ class Asker:
                 return int(answer) - 1
             self.write(self.style.bad("   Type one of the numbers."))
 
+    def choose_many(self, title: str, options: List[Tuple[str, str]], hint: str = "") -> List[int]:
+        """Several of the options: the numbers are typed separated by spaces; nothing typed = none."""
+        if not self.interactive:
+            raise Fail(f"{title} needs an answer: run {APP} in a terminal" + (f" or pass {hint}" if hint else ""))
+        self.write("")
+        self.write(" " + self.style.bold(title))
+        for i, (label, note) in enumerate(options, 1):
+            self.write(f"   {i}) {label}" + (self.style.dim("  " + note) if note else ""))
+        while True:
+            try:
+                answer = self.read(f" Numbers separated by spaces, or Enter for none: ").strip()
+            except EOFError:
+                raise Fail("no answer given")
+            if not answer:
+                return []
+            parts = answer.replace(",", " ").split()
+            if all(p.isdigit() and 1 <= int(p) <= len(options) for p in parts):
+                return sorted({int(p) - 1 for p in parts})
+            self.write(self.style.bad(f"   Type numbers from 1 to {len(options)}."))
+
     def confirm(self, question: str, default: bool = False, hint: str = "") -> bool:
         """For things that cannot be undone: --yes counts as an answer, a missing terminal does not."""
         if self.assume_yes:
@@ -521,8 +542,37 @@ def set_password_script() -> str:
             '&& "$P" -f > "$HOME/.vnc/passwd" && chmod 600 "$HOME/.vnc/passwd"')
 
 
-def session_script(size: str = DEFAULT_SIZE, dpi: int = DEFAULT_DPI, session: str = "startxfce4") -> str:
+# Run inside the desktop's own session bus right before the desktop starts. The picture is drawn by the phone's CPU, so window effects
+# (shadows, fading, a compositor) only double the work: they are off.
+PRESTART: Dict[str, str] = {
+    "mate": """# Ubuntu points MATE at a panel layout that needs applets which are not installed: the panel then stays empty and there is no
+# Applications menu. Once, forget that layout; always use MATE's own plain one (menus, clock, window list).
+if [ ! -f "$DIR/panel-v2" ]; then
+  gsettings reset-recursively org.mate.panel 2>/dev/null
+  touch "$DIR/panel-v2"
+fi
+gsettings set org.mate.panel default-layout default 2>/dev/null
+gsettings set org.mate.Marco.general compositing-manager false 2>/dev/null
+""",
+    "xfce": """XFWM="$HOME/.config/xfce4/xfconf/xfce-perchannel-xml"
+if [ ! -f "$XFWM/xfwm4.xml" ]; then
+  mkdir -p "$XFWM"
+  cat > "$XFWM/xfwm4.xml" <<'XML'
+<?xml version="1.0" encoding="UTF-8"?>
+<channel name="xfwm4" version="1.0">
+  <property name="general" type="empty">
+    <property name="use_compositing" type="bool" value="false"/>
+  </property>
+</channel>
+XML
+fi
+""",
+}
+
+
+def session_script(size: str = DEFAULT_SIZE, dpi: int = DEFAULT_DPI, session: str = "startxfce4", gui: str = "") -> str:
     """Runs inside the distro as the desktop user, in the foreground: VNC server, then the desktop; when the desktop ends the VNC server goes too."""
+    prestart = PRESTART.get(gui, "")
     return f"""#!/bin/sh
 # Mesh Phone desktop session. Written by meshphone; changes here are overwritten.
 DIR="$HOME/.meshphone"
@@ -531,6 +581,11 @@ PORT=$((5900 + NUM))
 SIZE="${{MESH_SIZE:-{size}}}"
 DPI="${{MESH_DPI:-{dpi}}}"
 SESSION="${{MESH_SESSION:-{session}}}"
+if [ "$1" = desktop ]; then
+  # Second half, started by the first one inside a fresh D-Bus session: settings first, then the desktop itself.
+  export LIBGL_ALWAYS_SOFTWARE=1 NO_AT_BRIDGE=1 MOZ_FAKE_NO_SANDBOX=1 MOZ_DISABLE_CONTENT_SANDBOX=1
+{prestart}  exec $SESSION
+fi
 XVNC=$(command -v Xtigervnc || command -v Xvnc)
 [ -n "$XVNC" ] || {{ echo "no VNC server is installed in this distribution" >&2; exit 2; }}
 mkdir -p "$DIR"
@@ -550,7 +605,7 @@ i=0
 while [ ! -S "/tmp/.X11-unix/X$NUM" ] && [ "$i" -lt 100 ]; do sleep 0.1; i=$((i + 1)); done
 export DISPLAY=":$NUM"
 echo $$ > "$DIR/session.pid"
-dbus-launch --exit-with-session $SESSION >"$DIR/session.log" 2>&1
+dbus-launch --exit-with-session sh "$0" desktop >"$DIR/session.log" 2>&1
 """
 
 
@@ -681,6 +736,11 @@ def start_desktop(d: Deps, state: dict, size: Optional[str] = None, dpi: Optiona
         d.sh.run(["termux-wake-lock"])
     size = size or state.get("size", DEFAULT_SIZE)
     dpi = dpi or state.get("dpi", DEFAULT_DPI)
+    gui = GUI_BY_KEY.get(state.get("gui", ""))
+    res = in_distro(d, alias, write_session_script_command(), user=user, capture=True,
+                    input=session_script(size, dpi, state.get("session") or (gui.session if gui else "startxfce4"), state.get("gui", "")))
+    if res.returncode != 0:
+        raise Fail("could not write the start script inside the distro: " + (res.stdout.strip()[:200] or "proot-distro failed"))
     script = "/home/%s/.meshphone/session.sh" % user
     args = ["proot-distro", "login", alias, "--user", user, "--", "env", f"MESH_SIZE={size}", f"MESH_DPI={dpi}",
             f"MESH_SESSION={state.get('session', 'startxfce4')}", "sh", script]
@@ -850,6 +910,119 @@ def render_status(rows: List[Row], style: Style) -> str:
     return "\n".join(lines)
 
 
+# ---------------------------------------------------------------- apps
+
+@dataclass(frozen=True)
+class App:
+    key: str
+    title: str
+    note: str
+    packages: Dict[str, Tuple[str, ...]]                 # per package manager; a missing manager = not available there
+    prepare: Dict[str, str] = field(default_factory=dict)   # per "pm" or "pm:os-id": a script to run first
+    after: str = ""                                      # a script to run after installing (sh, as root)
+    unavailable: Dict[str, str] = field(default_factory=dict)   # per "pm:os-id": why it cannot be had there
+
+
+FIREFOX_PPA = (
+    "export DEBIAN_FRONTEND=noninteractive; apt-get update && apt-get install -y software-properties-common ca-certificates gnupg && "
+    "add-apt-repository -y ppa:mozillateam/ppa && "
+    "printf 'Package: *\\nPin: release o=LP-PPA-mozillateam\\nPin-Priority: 1001\\n' > /etc/apt/preferences.d/mozilla-firefox"
+)
+# Chromium refuses to run inside proot with its own sandbox: these files are read by Debian's, Arch's and Fedora's launchers.
+CHROMIUM_FLAGS = (
+    "mkdir -p /etc/chromium.d /etc/chromium && "
+    "echo 'export CHROMIUM_FLAGS=\"$CHROMIUM_FLAGS --no-sandbox\"' > /etc/chromium.d/mesh-no-sandbox && "
+    "echo 'CHROMIUM_FLAGS=\"--no-sandbox\"' > /etc/chromium/chromium.conf; "
+    "for h in /home/*; do [ -d \"$h\" ] && echo '--no-sandbox' > \"$h/.config/chromium-flags.conf\" 2>/dev/null; done; true"
+)
+APPS: List[App] = [
+    App("firefox", "Firefox", "web browser",
+        {"apt": ("firefox",), "pacman": ("firefox",), "dnf": ("firefox",)},
+        prepare={"apt:ubuntu": FIREFOX_PPA},
+        unavailable={}),
+    App("chromium", "Chromium", "web browser (Chrome's open-source twin; Google Chrome itself has no phone version)",
+        {"apt": ("chromium",), "pacman": ("chromium",), "dnf": ("chromium",)},
+        after=CHROMIUM_FLAGS,
+        unavailable={"apt:ubuntu": "Ubuntu only ships Chromium as a snap, which cannot run here: use Firefox, or a Debian distribution"}),
+    App("libreoffice", "LibreOffice", "documents, spreadsheets, presentations",
+        {"apt": ("libreoffice-writer", "libreoffice-calc", "libreoffice-impress"), "pacman": ("libreoffice-fresh",),
+         "dnf": ("libreoffice-writer", "libreoffice-calc", "libreoffice-impress")}),
+    App("vlc", "VLC", "video and music", {"apt": ("vlc",), "pacman": ("vlc",), "dnf": ("vlc",)}),
+    App("gimp", "GIMP", "image editor", {"apt": ("gimp",), "pacman": ("gimp",), "dnf": ("gimp",)}),
+    App("geany", "Geany", "code and text editor", {"apt": ("geany",), "pacman": ("geany",), "dnf": ("geany",)}),
+    App("terminal", "Terminal", "the desktop's own terminal window (already there unless it was removed)",
+        {"apt": ("mate-terminal", "xfce4-terminal", "qterminal", "xterm"), "pacman": ("mate-terminal", "xfce4-terminal", "qterminal", "xterm"),
+         "dnf": ("mate-terminal", "xfce4-terminal", "qterminal", "xterm")}),
+]
+APP_BY_KEY = {a.key: a for a in APPS}
+TERMINAL_OF_GUI = {"mate": "mate-terminal", "xfce": "xfce4-terminal", "lxqt": "qterminal", "openbox": "xterm"}
+
+
+def app_plan(app: App, pm: str, os_id: str, gui: str = "") -> Tuple[Optional[str], List[str], str]:
+    """(reason it cannot be had, packages, script to run before). The terminal app is just the one of the current desktop."""
+    reason = app.unavailable.get(f"{pm}:{os_id}")
+    if reason:
+        return reason, [], ""
+    packages = list(app.packages.get(pm, ()))
+    if not packages:
+        return f"not available through {pm}", [], ""
+    if app.key == "terminal":
+        packages = [TERMINAL_OF_GUI.get(gui, "xterm")]
+    prepare = app.prepare.get(f"{pm}:{os_id}") or app.prepare.get(pm) or ""
+    return None, packages, prepare
+
+
+def do_apps(d: Deps, args) -> int:
+    """Installs programs inside the distribution: a browser, an office suite, an editor ..."""
+    state = load_state(d.paths)
+    if not state.get("distro"):
+        raise Fail(f"nothing is set up yet: run  {APP} setup")
+    alias = state["distro"]
+    res = in_distro(d, alias, probe_script(), capture=True)
+    if res.returncode != 0:
+        raise Fail(f"could not look inside {alias}: {res.stdout.strip()[:200] or 'proot-distro failed'}")
+    probe = parse_probe(res.stdout)
+    pm = probe.pm or state.get("pm", "")
+    if not pm:
+        raise Fail(f"{alias} has no package manager I know (apt, pacman, dnf)")
+    rows = [(a, app_plan(a, pm, probe.os_id, state.get("gui", ""))) for a in APPS]
+    if args.list:
+        for a, (reason, _, _) in rows:
+            d.out(f"  {a.key:<12} {a.title:<12} " + (d.style.bad("not here: " + reason) if reason else d.style.dim(a.note)))
+        return 0
+    wanted = [k.lower() for k in args.names]
+    if not wanted:
+        usable = [(a, plan) for a, plan in rows if not plan[0]]
+        picked = d.asker.choose_many("Which programs do you want?", [(a.title, a.note) for a, _ in usable], f"{APP} apps NAME ...")
+        wanted = [usable[i][0].key for i in picked]
+        if not wanted:
+            d.out(" Nothing chosen.")
+            return 0
+    code = 0
+    for key in wanted:
+        if key not in APP_BY_KEY:
+            raise Fail(f"'{key}' is not one of: " + ", ".join(APP_BY_KEY))
+        a = APP_BY_KEY[key]
+        reason, packages, prepare = app_plan(a, pm, probe.os_id, state.get("gui", ""))
+        if reason:
+            d.out(" " + d.style.bad(f"{a.title}: {reason}"))
+            code = 1
+            continue
+        d.step(f"Installing {a.title}")
+        if prepare and in_distro(d, alias, prepare).returncode != 0:
+            d.out(" " + d.style.bad(f"{a.title}: could not prepare the package source; the output above says why"))
+            code = 1
+            continue
+        if in_distro(d, alias, pm_install_script(pm, packages)).returncode != 0:
+            d.out(" " + d.style.bad(f"{a.title}: the package manager could not install it; the output above says why"))
+            code = 1
+            continue
+        if a.after:
+            in_distro(d, alias, a.after)
+        d.say(f"{a.title} is installed. It is in the desktop's Applications menu.")
+    return code
+
+
 # ---------------------------------------------------------------- setup
 
 def write_launcher(d: Deps) -> None:
@@ -943,7 +1116,7 @@ def step_user_and_files(d: Deps, distro: Distro, state: dict, gui_key: str, size
         raise Fail(f"could not create the '{USER}' user inside {distro.alias}")
     session_cmd = GUI_BY_KEY[gui_key].session
     res = in_distro(d, distro.alias, write_session_script_command(), user=USER,
-                    input=session_script(size, dpi, session_cmd), capture=True)
+                    input=session_script(size, dpi, session_cmd, gui_key), capture=True)
     if res.returncode != 0:
         raise Fail("could not write the start script inside the distro: " + (res.stdout.strip()[:200] or "proot-distro failed"))
     res = in_distro(d, distro.alias, set_password_script(), user=USER, input=secret + "\n", capture=True)
@@ -1135,6 +1308,9 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--wait", type=float, default=45.0, help="seconds to wait for it to answer")
     cn = sub.add_parser("connect", help="for the Mesh app: start the desktop if needed and print how to reach it (key=value lines)")
     cn.add_argument("--wait", type=float, default=60.0, help="seconds to wait for it to answer")
+    ap = sub.add_parser("apps", help="install programs in the distribution: a browser, an office suite, an editor ...")
+    ap.add_argument("names", nargs="*", metavar="NAME", help="firefox chromium libreoffice vlc gimp geany terminal (none: choose from a list)")
+    ap.add_argument("--list", action="store_true", help="what can be installed here")
     sub.add_parser("stop", help="stop the desktop")
     st = sub.add_parser("status", help="what is installed and running")
     st.add_argument("--json", action="store_true")
@@ -1148,7 +1324,7 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
-HANDLERS = {"setup": do_setup, "gui": do_setup, "start": do_start, "connect": do_connect, "stop": do_stop, "status": do_status,
+HANDLERS = {"setup": do_setup, "gui": do_setup, "start": do_start, "connect": do_connect, "apps": do_apps, "stop": do_stop, "status": do_status,
             "secret": do_secret, "logs": do_logs, "shell": do_shell}
 
 
