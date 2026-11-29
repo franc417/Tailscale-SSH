@@ -65,9 +65,15 @@ class RfbClient(
     @Volatile private var screens: List<Screen> = emptyList()
     @Volatile private var closing = false
     @Volatile private var socket: Socket? = null
-    private var out: BufferedOutputStream? = null
-    private val outLock = Any()
     private var thread: Thread? = null
+
+    // Everything that goes to the server goes through this queue and one writer thread. The callers are the screen's touch handlers, which
+    // run on the app's main thread, where Android forbids network use (and a slow server must never freeze the screen).
+    private val queueLock = java.util.concurrent.locks.ReentrantLock()
+    private val queueChanged = queueLock.newCondition()
+    private val queue = java.util.ArrayDeque<ByteArray>()
+    private var writerDone = false          // no more messages are accepted; the writer finishes what is queued and closes the socket
+    @Volatile private var writer: Thread? = null
 
     fun start() {
         val t = Thread({ run() }, "mesh-vnc")
@@ -76,8 +82,34 @@ class RfbClient(
         t.start()
     }
 
+    /** Ends the connection. What was already queued (a key release, a button up) is sent first; this never blocks on the network. */
     fun close() {
         closing = true
+        val w = writer
+        if (w == null) {
+            closeSocket()
+            return
+        }
+        queueLock.lock()
+        try {
+            writerDone = true
+            queueChanged.signalAll()
+        } finally {
+            queueLock.unlock()
+        }
+        // If the server is not reading (so the writer is stuck), do not wait for it for ever.
+        val guard = Thread({
+            try {
+                Thread.sleep(CLOSE_GRACE_MS)
+            } catch (_: InterruptedException) {
+            }
+            closeSocket()
+        }, "mesh-vnc-close")
+        guard.isDaemon = true
+        guard.start()
+    }
+
+    private fun closeSocket() {
         try {
             socket?.close()
         } catch (_: IOException) {
@@ -116,15 +148,57 @@ class RfbClient(
         return true
     }
 
+    /** Queues a message for the writer thread; returns at once. A pointer message replaces a queued one with the same buttons: only the newest position matters. */
     private fun send(bytes: ByteArray) {
-        synchronized(outLock) {
-            val o = out ?: return
-            try {
-                o.write(bytes)
-                o.flush()
-            } catch (_: IOException) {
-                // the reader thread notices the broken connection and reports it
+        queueLock.lock()
+        try {
+            if (writerDone || queue.size >= MAX_QUEUED) return
+            val last = queue.peekLast()
+            if (last != null && isPointer(bytes) && isPointer(last) && last[1] == bytes[1]) queue.pollLast()
+            queue.addLast(bytes)
+            queueChanged.signalAll()
+        } finally {
+            queueLock.unlock()
+        }
+    }
+
+    private fun isPointer(message: ByteArray) = message.size == 6 && message[0] == 5.toByte()
+
+    /** The next message to write, waiting for one; null once [close] was called and everything queued has been taken. */
+    private fun nextMessage(): ByteArray? {
+        queueLock.lock()
+        try {
+            while (queue.isEmpty()) {
+                if (writerDone) return null
+                queueChanged.awaitUninterruptibly()
             }
+            return queue.pollFirst()
+        } finally {
+            queueLock.unlock()
+        }
+    }
+
+    private fun writeLoop(output: BufferedOutputStream) {
+        try {
+            while (true) {
+                val message = nextMessage() ?: break
+                output.write(message)
+                if (queueIsEmpty()) output.flush()
+            }
+            output.flush()
+        } catch (_: IOException) {
+            // the reader thread notices the broken connection and reports it
+        } finally {
+            if (closing) closeSocket()
+        }
+    }
+
+    private fun queueIsEmpty(): Boolean {
+        queueLock.lock()
+        try {
+            return queue.isEmpty()
+        } finally {
+            queueLock.unlock()
         }
     }
 
@@ -141,7 +215,11 @@ class RfbClient(
                 if (closing) return finish(Closed.BY_US, "") else throw RfbException("Nothing answers at $host:$port: ${e.message ?: "connection refused"}", Closed.CONNECT_FAILED)
             }
             val input = DataInputStream(BufferedInputStream(s.getInputStream(), 1 shl 16))
-            out = BufferedOutputStream(s.getOutputStream(), 1 shl 14)
+            val output = BufferedOutputStream(s.getOutputStream(), 1 shl 14)
+            val w = Thread({ writeLoop(output) }, "mesh-vnc-write")
+            w.isDaemon = true
+            writer = w
+            w.start()
             handshake(input)
             readLoop(input)
         } catch (e: RfbException) {
@@ -149,6 +227,14 @@ class RfbClient(
         } catch (e: IOException) {
             finish(if (closing) Closed.BY_US else Closed.LOST, "The desktop connection ended: ${e.message ?: "closed"}")
         } finally {
+            // The reader is done: the writer has nothing left to say to this server.
+            queueLock.lock()
+            try {
+                writerDone = true
+                queueChanged.signalAll()
+            } finally {
+                queueLock.unlock()
+            }
             try {
                 s.close()
             } catch (_: IOException) {
@@ -350,6 +436,8 @@ class RfbClient(
         const val ENC_COPY_RECT = 1
         const val ENC_DESKTOP_SIZE = -223
         const val ENC_EXTENDED_DESKTOP_SIZE = -308
+        private const val MAX_QUEUED = 20_000
+        private const val CLOSE_GRACE_MS = 1_000L
         private const val MAX_RECT_BYTES = 64 * 1024 * 1024
         private const val MAX_CLIPBOARD = 262_144
         private const val MAX_SKIP = 64L * 1024 * 1024

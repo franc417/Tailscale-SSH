@@ -325,6 +325,68 @@ class RfbClientTest {
     }
 
     @Test
+    fun `sending never waits for the server`() {
+        // The app's touch handlers call these on its main thread, where waiting for the network is forbidden (and would freeze the screen).
+        val events = Events()
+        val setup = mutableListOf<ByteArray>()
+        val release = CountDownLatch(1)
+        Server { i, o ->
+            handshake(i, o, "p", 100, 100, setup)
+            release.await(30, TimeUnit.SECONDS)                    // a server that has stopped reading
+        }.use { server ->
+            val client = RfbClient("127.0.0.1", server.port, "p", events)
+            client.start()
+            assertEquals("100x100 test desk", events.connected.poll(5, TimeUnit.SECONDS))
+            val started = System.nanoTime()
+            for (i in 0 until 600_000) {                            // far more than the socket's buffers hold
+                client.key(0x61 + (i % 20), i % 2 == 0)
+                client.pointer(i % 100, i % 50, i % 2)
+            }
+            val tookMs = (System.nanoTime() - started) / 1_000_000
+            assertTrue("sending blocked for ${tookMs}ms", tookMs < 5_000)
+            release.countDown()
+            client.close()
+        }
+    }
+
+    @Test
+    fun `close sends what was queued before it and the last pointer position survives merging`() {
+        val events = Events()
+        val setup = mutableListOf<ByteArray>()
+        val received = LinkedBlockingQueue<List<ByteArray>>()
+        Server { i, o ->
+            handshake(i, o, "p", 800, 600, setup)
+            val all = mutableListOf<ByteArray>()
+            try {
+                while (true) all.add(i.message())
+            } catch (e: java.io.EOFException) {
+                // the client closed: everything it sent is in [all]
+            }
+            received.add(all)
+        }.use { server ->
+            val client = RfbClient("127.0.0.1", server.port, "p", events)
+            client.start()
+            assertEquals("800x600 test desk", events.connected.poll(5, TimeUnit.SECONDS))
+            for (i in 0 until 5_000) client.pointer(i % 800, i % 600, 0)     // a swipe: most of these may be merged
+            client.pointer(123, 456, 1)                                      // button down
+            client.key(0xFFE1, true)
+            client.key(0xFFE1, false)                                        // a release right before the screen closes
+            client.close()
+            val all = received.poll(10, TimeUnit.SECONDS)!!
+            assertEquals(RfbClient.Closed.BY_US, events.closed.poll(5, TimeUnit.SECONDS)?.first)
+            val inputs = all.filter { (it[0].toInt() and 0xFF) == 4 || (it[0].toInt() and 0xFF) == 5 }
+            val pointers = inputs.filter { (it[0].toInt() and 0xFF) == 5 }
+            val last = pointers.last()
+            assertEquals(1, last[1].toInt())
+            assertEquals(123, ((last[2].toInt() and 0xFF) shl 8) or (last[3].toInt() and 0xFF))
+            assertEquals(456, ((last[4].toInt() and 0xFF) shl 8) or (last[5].toInt() and 0xFF))
+            val keys = inputs.filter { (it[0].toInt() and 0xFF) == 4 }
+            assertEquals(listOf(1, 0), keys.map { it[1].toInt() })          // pressed, then released: both arrived before the connection ended
+            assertEquals(inputs.last(), keys.last())                         // and in order: the release is the last thing sent
+        }
+    }
+
+    @Test
     fun `bell colour map and clipboard messages are read past`() {
         val events = Events()
         val setup = mutableListOf<ByteArray>()
