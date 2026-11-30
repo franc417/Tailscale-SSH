@@ -85,6 +85,10 @@ def make_deps(tmp_path, sh=None, answers=(), interactive=True, assume_yes=False,
     deps = mp.Deps(sh or FakeSh(), paths, asker, mp.Style(False), out=out.append, sleep=lambda s: None, banner=banner,
                    alive=alive or (lambda pid: False), kill=lambda pid, sig: kills.append((pid, sig)),
                    environ={"PREFIX": paths.prefix})
+    def no_files(path):
+        raise OSError("tests do not read this machine's files")
+
+    deps.read_file = no_files
     deps.lines = out
     deps.kills = kills
     deps.reader = reader
@@ -931,7 +935,7 @@ def test_the_terminal_app_is_the_one_of_the_current_desktop(tmp_path):
 
 
 def test_apps_menu_takes_several_numbers_and_leaves_out_what_is_not_available(tmp_path):
-    d, sh = apps_deps(tmp_path, ["os=ubuntu"], answers=["1 2"])
+    d, sh = apps_deps(tmp_path, ["os=ubuntu"], answers=["2 3"])
     assert mp.do_apps(d, AppsArgs()) == 0
     menu = "\n".join(d.lines)
     assert "Firefox" in menu and "LibreOffice" in menu and "Chromium" not in menu         # Chromium cannot be had on Ubuntu
@@ -983,3 +987,197 @@ def test_start_writes_the_start_script_again_so_updates_reach_an_existing_deskto
     mp.start_desktop(d, dict(STATE, gui="mate", session="mate-session"))
     writes = [i for a, i in sh.calls if a[-1] == mp.write_session_script_command()]
     assert writes and "org.mate.panel" in writes[0]
+
+
+# ---------------------------------------------------------------- share (Remote Desktop)
+
+class ShareSh(FakeSh):
+    def __init__(self, probe_text, addresses=("192.168.1.20/24", "100.101.102.103/32"), have_xrdp=True):
+        super().__init__(probe_text)
+        self.addresses = list(addresses)
+        self.have |= {"ip"}
+
+    def run(self, args, input=None, capture=False):
+        if args[:1] == ["ip"]:
+            self.calls.append((list(args), input))
+            return mp.Result(0, "\n".join(f"{i + 2}: eth{i}    inet {a} scope global" for i, a in enumerate(self.addresses)))
+        return super().run(args, input, capture)
+
+
+class ShareArgs:
+    def __init__(self, action=None, lan=False, install=False, lines=True):
+        self.action, self.lan, self.install, self.lines = action, lan, install, lines
+
+
+def run_share(d, **kw):
+    import contextlib
+    import io
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        code = mp.do_share(d, ShareArgs(**kw))
+    fields = dict(line.split("=", 1) for line in buf.getvalue().splitlines() if "=" in line)
+    return code, fields
+
+
+def share_deps(tmp_path, monkeypatch, probe_lines=("pm=apt-get", "os=ubuntu", "xrdp=1"), **sh_kw):
+    sh = ShareSh(probe(*probe_lines), **sh_kw)
+    d = make_deps(tmp_path, sh)
+    install_distro(d)
+    mp.save_state(d.paths, dict(STATE, pm="apt"))
+    mp.write_secret(d.paths, "abcd2345")
+    monkeypatch.setattr(mp, "port_open", lambda host, port, timeout=1.0: True)
+    return d, sh
+
+
+def test_share_binds_to_the_tailscale_address_and_hands_over_the_login(tmp_path, monkeypatch):
+    d, sh = share_deps(tmp_path, monkeypatch)
+    code, f = run_share(d)
+    assert code == 0 and f["ready"] == "true"
+    assert (f["host"], f["port"], f["user"], f["password"], f["via"]) == ("100.101.102.103", "3390", "mesh", "abcd2345", "tailscale")
+    scripts = sh.scripts()
+    config = next(s for s in scripts if "xrdp.ini" in s)
+    assert "port=tcp://100.101.102.103:3390" in config and "0.0.0.0" not in config
+    assert sh.spawned and sh.spawned[0][0][-2:] == ["sh", mp.RDP_LAUNCHER]
+    pw = [(a, i) for a, i in sh.calls if a[-1] == mp.rdp_password_script()]
+    assert pw and pw[0][1] == "abcd2345\n" and "abcd2345" not in " ".join(pw[0][0])         # the password goes in on stdin
+    order = [i for i, s in enumerate(scripts) if "xrdp.ini" in s or "chpasswd" in s or "/proc/[0-9]*" in s]
+    assert scripts[order[0]] == mp.rdp_stop_script()                                         # a clean start
+
+
+def test_share_without_tailscale_listens_on_the_wifi_and_says_so(tmp_path, monkeypatch):
+    d, sh = share_deps(tmp_path, monkeypatch, addresses=("192.168.1.20/24",))
+    code, f = run_share(d)
+    assert code == 0 and f["via"] == "lan" and f["host"] == "192.168.1.20"
+    assert "port=tcp://0.0.0.0:3390" in next(s for s in sh.scripts() if "xrdp.ini" in s)
+
+
+def test_share_lan_flag_opens_every_network_even_with_tailscale(tmp_path, monkeypatch):
+    d, sh = share_deps(tmp_path, monkeypatch)
+    code, f = run_share(d, lan=True)
+    assert f["via"] == "any" and f["addresses"].split(",")[0] == "100.101.102.103" and "192.168.1.20" in f["addresses"]
+
+
+def test_share_asks_before_installing_and_installs_when_told(tmp_path, monkeypatch):
+    d, sh = share_deps(tmp_path, monkeypatch, probe_lines=("pm=apt-get", "os=ubuntu"))
+    code, f = run_share(d)
+    assert code == 1 and f["ready"] == "false" and f["install"] == "true" and "--install" in f["error"]
+    assert not any("apt-get install" in s for s in sh.scripts())
+    code, f = run_share(d, install=True)
+    assert code == 0 and any("apt-get install -y xrdp xorgxrdp dbus-x11" in s for s in sh.scripts())
+
+
+def test_share_is_not_offered_where_xrdp_is_not_packaged(tmp_path, monkeypatch):
+    d, sh = share_deps(tmp_path, monkeypatch, probe_lines=("pm=pacman", "os=arch"))
+    code, f = run_share(d)
+    assert code == 1 and "not available" in f["error"]
+
+
+def test_share_needs_a_setup_and_a_network(tmp_path, monkeypatch):
+    with pytest.raises(mp.Fail):
+        mp.do_share(make_deps(tmp_path), ShareArgs())
+    d, sh = share_deps(tmp_path / "n", monkeypatch, addresses=())
+    code, f = run_share(d)
+    assert code == 1 and "network" in f["error"]
+
+
+def test_share_stop_ends_the_server_and_its_desktops(tmp_path, monkeypatch):
+    d, sh = share_deps(tmp_path, monkeypatch)
+    code, f = run_share(d, action="stop")
+    assert code == 0 and f["stopped"] == "true"
+    assert mp.rdp_stop_script() in sh.scripts()
+
+
+def test_share_status(tmp_path, monkeypatch):
+    d, sh = share_deps(tmp_path, monkeypatch)
+    code, f = run_share(d, action="status")
+    assert code == 0 and f["ready"] == "true" and f["installed"] == "true"
+    monkeypatch.setattr(mp, "port_open", lambda host, port, timeout=1.0: False)
+    code, f = run_share(d, action="status")
+    assert code == 1 and f["ready"] == "false"
+
+
+def test_share_in_words_for_a_person(tmp_path, monkeypatch):
+    d, sh = share_deps(tmp_path, monkeypatch)
+    assert mp.do_share(d, ShareArgs(lines=False)) == 0
+    text = "\n".join(d.lines)
+    assert "mstsc" in text and "100.101.102.103:3390" in text and "abcd2345" in text and "Tailscale" in text
+
+
+def test_rdp_scripts_are_valid_shell_and_name_what_they_do():
+    for text in (mp.rdp_config_script("100.1.2.3"), mp.rdp_password_script(), mp.rdp_stop_script()):
+        assert subprocess.run(["sh", "-n", "-c", text]).returncode == 0, text
+    config = mp.rdp_config_script("100.1.2.3", 3391)
+    assert "port=tcp://100.1.2.3:3391" in config and 'session.sh" desktop' in config and "kill 0" in config
+    assert "pkill" not in mp.rdp_stop_script()                  # small images have no pkill
+
+
+def test_local_addresses_put_tailscale_first_and_skip_loopback(tmp_path):
+    sh = ShareSh("", addresses=("127.0.0.1/8", "192.168.1.20/24", "169.254.3.4/16", "100.90.80.70/32", "192.168.1.20/24"))
+    assert mp.local_addresses(sh) == ["100.90.80.70", "192.168.1.20"]
+
+
+# ---------------------------------------------------------------- chrome, firefox tuning, doctor
+
+def test_chrome_is_installed_from_googles_arm64_package_on_debian_and_ubuntu(tmp_path):
+    for os_id in ("ubuntu", "debian"):
+        d, sh = apps_deps(tmp_path / os_id, [f"os={os_id}"])
+        assert mp.do_apps(d, AppsArgs(["chrome"])) == 0
+        scripts = sh.scripts()
+        deb = next(s for s in scripts if "google-chrome-stable_current_$A.deb" in s)
+        assert "dpkg --print-architecture" in deb and "https://dl.google.com/linux/direct/" in deb
+        assert any("chrome-flags.conf" in s and "--no-sandbox" in s for s in scripts)
+
+
+def test_chrome_comes_first_in_the_menu_and_is_missing_on_arch_and_fedora(tmp_path):
+    d, sh = apps_deps(tmp_path, ["os=ubuntu"], answers=[""])
+    mp.do_apps(d, AppsArgs())
+    menu = [line for line in d.lines if line.strip().startswith("1)")]
+    assert menu and "Google Chrome" in menu[0]
+    for pm, os_id in (("pacman", "arch"), ("dnf", "fedora")):
+        assert "no" in mp.app_plan(mp.APP_BY_KEY["chrome"], pm, os_id)[0].lower() or "not" in mp.app_plan(mp.APP_BY_KEY["chrome"], pm, os_id)[0].lower()
+
+
+def test_chromium_on_ubuntu_points_to_chrome(tmp_path):
+    reason = mp.app_plan(mp.APP_BY_KEY["chromium"], "apt", "ubuntu")[0]
+    assert "Chrome" in reason and "snap" in reason
+
+
+def test_firefox_is_set_up_light_for_a_phone(tmp_path):
+    d, sh = apps_deps(tmp_path, ["os=ubuntu"])
+    mp.do_apps(d, AppsArgs(["firefox"]))
+    tune = next(s for s in sh.scripts() if "mesh-phone.js" in s)
+    for pref in ("security.sandbox.content.level", "dom.ipc.processCount", "fission.autostart", "gfx.webrender.software"):
+        assert pref in tune
+    assert subprocess.run(["sh", "-n", "-c", tune]).returncode == 0
+    assert "MOZ_DISABLE_RDD_SANDBOX=1" in mp.session_script("1600x720", 120, "mate-session", "mate")
+
+
+def test_every_app_script_is_valid_shell():
+    for a in mp.APPS:
+        for text in list(a.script.values()) + list(a.prepare.values()) + ([a.after] if a.after else []):
+            assert subprocess.run(["sh", "-n", "-c", text]).returncode == 0, (a.key, text[:80])
+
+
+class PropSh:
+    def __init__(self, props):
+        self.props = props
+
+    def run(self, args, input=None, capture=False):
+        if args[0] == "getprop" and args[1] in self.props:
+            return mp.Result(0, self.props[args[1]] + "\n")
+        return mp.Result(1, "")
+
+    def which(self, name):
+        return name
+
+
+def test_doctor_explains_the_android_process_limit_on_new_androids(tmp_path):
+    d = make_deps(tmp_path, PropSh({"ro.build.version.sdk": "36", "ro.build.version.release": "16"}))
+    d.read_file = lambda p: "MemTotal:        7864320 kB\n"
+    assert mp.do_doctor(d, None) == 0
+    text = "\n".join(d.lines)
+    assert "Android  16 (API 36)" in text and "7680 MB" in text
+    assert "Disable child process restrictions" in text and "settings_enable_monitor_phantom_procs" in text and "firefox 2>&1" in text
+    d = make_deps(tmp_path / "old", PropSh({"ro.build.version.sdk": "29", "ro.build.version.release": "10"}))
+    mp.do_doctor(d, None)
+    assert "child process" not in "\n".join(d.lines)

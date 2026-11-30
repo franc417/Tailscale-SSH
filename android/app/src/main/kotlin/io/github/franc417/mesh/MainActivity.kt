@@ -125,6 +125,20 @@ class MainActivity : Activity() {
             addView(Ui.button(this@MainActivity, "Open desktop") {
                 startActivity(Intent(this@MainActivity, PhoneDesktopActivity::class.java))
             })
+            if (termux) {
+                val tools = PhoneTools(this@MainActivity)
+                addView(Ui.gap(this@MainActivity, 8))
+                addView(Ui.button(this@MainActivity, "Share to a laptop (Remote Desktop)") { tools.share() })
+                addView(Ui.gap(this@MainActivity, 8))
+                addView(Ui.button(this@MainActivity, "Cast this screen") { tools.cast() })
+                addView(Ui.gap(this@MainActivity, 8))
+                addView(Ui.button(this@MainActivity, "Install apps (Chrome, Firefox, LibreOffice ...)") { tools.installApps() })
+                addView(Ui.gap(this@MainActivity, 8))
+                addView(Ui.text(this@MainActivity, "A program keeps crashing?", 13f, Ui.MUTED).apply {
+                    setOnClickListener { tools.crashHelp() }
+                    setPadding(0, Ui.dp(this@MainActivity, 6), 0, Ui.dp(this@MainActivity, 6))
+                })
+            }
         }
     }
 

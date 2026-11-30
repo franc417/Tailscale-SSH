@@ -5,6 +5,7 @@
     meshphone gui         look at the desktop(s) in the distro: use the one found, delete it and install another, or pick one
     meshphone start       start the desktop in the background (the Mesh app will talk to 127.0.0.1:5901)
     meshphone connect     for the Mesh app: start it if needed, print how to reach it (key=value lines)
+    meshphone share       share the desktop with a laptop through Remote Desktop (Windows: Windows+R, mstsc); share stop ends it
     meshphone apps        install programs: a browser (Firefox, Chromium), LibreOffice, VLC, GIMP, an editor ...
     meshphone stop        stop it
     meshphone status      what is installed and what is running (--json for the app)
@@ -364,6 +365,7 @@ def probe_script() -> str:
         'if has Xtigervnc; then echo xvnc=Xtigervnc; elif has Xvnc; then echo xvnc=Xvnc; fi',
         'if has vncpasswd || has tigervncpasswd; then echo vncpasswd=1; fi',
         'has dbus-launch && echo dbus=1',
+        'has xrdp && has xrdp-sesman && echo xrdp=1',
         f'if id {USER} >/dev/null 2>&1; then echo user=1; fi',
         'true',
     ]
@@ -378,6 +380,7 @@ class Probe:
     xvnc: str = ""
     vncpasswd: bool = False
     dbus: bool = False
+    xrdp: bool = False
     user: bool = False
 
     @property
@@ -413,6 +416,8 @@ def parse_probe(text: str) -> Probe:
             p.vncpasswd = value == "1"
         elif key == "dbus":
             p.dbus = value == "1"
+        elif key == "xrdp":
+            p.xrdp = value == "1"
         elif key == "user":
             p.user = value == "1"
     return p
@@ -583,7 +588,7 @@ DPI="${{MESH_DPI:-{dpi}}}"
 SESSION="${{MESH_SESSION:-{session}}}"
 if [ "$1" = desktop ]; then
   # Second half, started by the first one inside a fresh D-Bus session: settings first, then the desktop itself.
-  export LIBGL_ALWAYS_SOFTWARE=1 NO_AT_BRIDGE=1 MOZ_FAKE_NO_SANDBOX=1 MOZ_DISABLE_CONTENT_SANDBOX=1
+  export LIBGL_ALWAYS_SOFTWARE=1 NO_AT_BRIDGE=1 MOZ_FAKE_NO_SANDBOX=1 MOZ_DISABLE_CONTENT_SANDBOX=1 MOZ_DISABLE_GMP_SANDBOX=1 MOZ_DISABLE_RDD_SANDBOX=1 MOZ_DISABLE_SOCKET_PROCESS_SANDBOX=1 MOZ_DISABLE_UTILITY_SANDBOX=1
 {prestart}  exec $SESSION
 fi
 XVNC=$(command -v Xtigervnc || command -v Xvnc)
@@ -669,6 +674,7 @@ class Deps:
     alive: Callable[[int], bool] = pid_alive
     kill: Callable[[int, int], None] = os.kill
     environ: dict = field(default_factory=lambda: dict(os.environ))
+    read_file: Callable[[str], str] = lambda path: open(path, encoding="utf-8").read()
 
     def step(self, text: str) -> None:
         self.out("")
@@ -884,7 +890,7 @@ def gather_rows(d: Deps, state: dict) -> List[Row]:
     missing = [p for p in ("proot-distro", "pulseaudio") if not which(p)]
     rows.append(Row("Termux tools", "ok" if not missing else "bad", "installed" if not missing else "missing",
                     "proot-distro, pulseaudio" if not missing else "missing: " + ", ".join(missing)))
-    rows.append(tailscale_row(tailscale_summary(d.sh)))
+    rows.append(tailscale_row(tailscale_summary(d.sh, d.read_file)))
     alias = state.get("distro", "")
     if not alias:
         rows.append(Row("Distribution", "wait", "not set up", f"run  {APP} setup"))
@@ -910,6 +916,207 @@ def render_status(rows: List[Row], style: Style) -> str:
     return "\n".join(lines)
 
 
+# ---------------------------------------------------------------- sharing to a laptop: Remote Desktop (RDP), which Windows has built in
+
+RDP_PORT = 3390          # not 3389: that one is Windows' own, and a phone cannot use ports below 1024 anyway
+RDP_PACKAGES: Dict[str, Tuple[str, ...]] = {"apt": ("xrdp", "xorgxrdp", "dbus-x11"), "dnf": ("xrdp", "xorgxrdp", "dbus-x11")}
+RDP_LAUNCHER = "/usr/local/bin/meshphone-rdp"
+RDP_PID = "/run/meshphone-rdp.pid"
+
+
+def rdp_config_script(bind: str, port: int = RDP_PORT) -> str:
+    """As root in the distro: xrdp listens on [bind]:[port] only, and the desktop it starts is the same one meshphone starts for VNC."""
+    return f"""set -e
+INI=/etc/xrdp/xrdp.ini
+mkdir -p /run/xrdp /var/run/xrdp /var/log/xrdp /usr/local/bin
+chown xrdp:xrdp /run/xrdp /var/log/xrdp 2>/dev/null || true
+sed -i -e '/^address=/d' -e '/^;address=/d' -e '0,/^port=/s|^port=.*|port=tcp://{bind}:{port}|' "$INI"
+grep -q '^port=tcp://{bind}:{port}$' "$INI"
+cat > /etc/xrdp/startwm.sh <<'XEOF'
+#!/bin/sh
+exec dbus-launch --exit-with-session sh "$HOME/.meshphone/session.sh" desktop
+XEOF
+chmod 755 /etc/xrdp/startwm.sh
+cat > {RDP_LAUNCHER} <<'XEOF'
+#!/bin/sh
+# Mesh Phone: runs the Remote Desktop server in the foreground (no systemd here); stopping this stops it.
+echo $$ > {RDP_PID}
+trap 'kill 0' TERM INT
+rm -f /run/xrdp/*.pid /var/run/xrdp/*.pid
+xrdp-sesman --nodaemon &
+sleep 1
+xrdp --nodaemon &
+wait
+XEOF
+chmod 755 {RDP_LAUNCHER}
+"""
+
+
+def rdp_password_script() -> str:
+    """Reads the password on stdin: the desktop user's Linux password is what Remote Desktop asks for."""
+    return f'read -r P && printf "%s:%s\\n" {USER} "$P" | chpasswd'
+
+
+def rdp_stop_script() -> str:
+    """As root: ends the server and the desktops it started, without needing pkill (small images have none)."""
+    return ("for p in /proc/[0-9]*; do read -r c < \"$p/comm\" 2>/dev/null || continue; "
+            "case \"$c\" in xrdp|xrdp-sesman|xrdp-chansrv|Xorg) kill \"${p#/proc/}\" 2>/dev/null;; esac; done; "
+            f"[ -f {RDP_PID} ] && kill \"$(cat {RDP_PID})\" 2>/dev/null; rm -f {RDP_PID} /run/xrdp/*.pid; true")
+
+
+def local_addresses(sh, read_file: Callable[[str], str] = lambda p: open(p, encoding="utf-8").read()) -> List[str]:
+    """This phone's own IPv4 addresses (not 127.x), the tailnet one first."""
+    found: List[str] = []
+    for args in (["ip", "-4", "-o", "addr"], ["ifconfig"]):
+        if sh.which(args[0]):
+            res = sh.run(args, capture=True)
+            if res.returncode == 0 and res.stdout.strip():
+                found = parse_ip_addr(res.stdout)
+                break
+    if not found:
+        try:
+            found = parse_fib_trie(read_file("/proc/net/fib_trie"))
+        except OSError:
+            found = []
+    found = [a for a in dict.fromkeys(found) if not a.startswith("127.") and not a.startswith("169.254.")]
+    return sorted(found, key=lambda a: (not is_tailnet_ip(a), found.index(a)))
+
+
+def port_open(host: str, port: int, timeout: float = 1.0) -> bool:
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def do_share(d: Deps, args) -> int:
+    """Shares the Linux desktop with another computer through Remote Desktop (RDP): Windows, macOS and Linux all have a client for it,
+    nothing to install on the other computer. `share` starts it, `share stop` ends it, `share status` says how it stands.
+    With --lines the answer is key=value lines for the Mesh app."""
+    action = args.action or "start"
+    state = load_state(d.paths)
+    if not state.get("distro") or not state.get("gui"):
+        raise Fail(f"nothing is set up yet: run  {APP} setup")
+    alias, user = state["distro"], state.get("user", USER)
+
+    def lines(**fields) -> int:
+        for key, value in fields.items():
+            print(f"{key}={str(value).replace(chr(10), ' ')}")
+        return 0 if fields.get("ready") == "true" or fields.get("stopped") == "true" else 1
+
+    def say(text: str) -> None:
+        if not args.lines:
+            d.out(text)
+
+    if action == "stop":
+        in_distro(d, alias, rdp_stop_script())
+        say(" Sharing stopped.")
+        return lines(stopped="true") if args.lines else 0
+    quiet = Deps(d.sh, d.paths, d.asker, d.style, out=(lambda _t: None) if args.lines else d.out, sleep=d.sleep, banner=d.banner,
+                 alive=d.alive, kill=d.kill, environ=d.environ, read_file=d.read_file)
+
+    res = in_distro(d, alias, probe_script(), capture=True)
+    if res.returncode != 0:
+        return lines(ready="false", error=f"could not look inside {alias}: {res.stdout.strip()[:150] or 'proot-distro failed'}")
+    probe = parse_probe(res.stdout)
+    pm = probe.pm or state.get("pm", "")
+    if pm not in RDP_PACKAGES:
+        return lines(ready="false", error=f"Remote Desktop is not available through '{pm or 'this distribution'}': use Debian, Ubuntu or Fedora")
+    if action == "status":
+        up = port_open("127.0.0.1", RDP_PORT) or any(port_open(a, RDP_PORT) for a in local_addresses(d.sh, d.read_file))
+        return lines(ready="true" if up else "false", installed="true" if probe.xrdp else "false", port=RDP_PORT,
+                     error="" if up else "Remote Desktop sharing is not running")
+    if not probe.xrdp:
+        if not args.install:
+            return lines(ready="false", install="true", error=f"the Remote Desktop server is not installed yet: run  {APP} share --install")
+        d.step("Installing the Remote Desktop server")
+        if in_distro(d, alias, pm_install_script(pm, list(RDP_PACKAGES[pm]))).returncode != 0:
+            return lines(ready="false", error="the package manager could not install the Remote Desktop server; the output above says why")
+    secret = read_secret(d.paths)
+    if not secret:
+        return lines(ready="false", setup="true", error=f"no password is saved: run  {APP} setup")
+    # The start script the desktop session runs (also for VNC): written fresh, so it is always the current one.
+    gui = GUI_BY_KEY.get(state.get("gui", ""))
+    res = in_distro(d, alias, write_session_script_command(), user=user, capture=True,
+                    input=session_script(state.get("size", DEFAULT_SIZE), state.get("dpi", DEFAULT_DPI),
+                                         state.get("session") or (gui.session if gui else "startxfce4"), state.get("gui", "")))
+    if res.returncode != 0:
+        return lines(ready="false", error="could not write the start script inside the distro")
+    addresses = local_addresses(d.sh, d.read_file)
+    ts = tailscale_summary(d.sh, d.read_file)
+    tail = [a for a in addresses if is_tailnet_ip(a)]
+    if args.lan or not tail:
+        bind, via = "0.0.0.0", ("lan" if not tail else "any")
+    else:
+        bind, via = tail[0], "tailscale"
+    if not addresses:
+        return lines(ready="false", error="this phone has no network address: connect to Wi-Fi or Tailscale first")
+    in_distro(d, alias, rdp_stop_script())               # a clean start: an old one may be listening somewhere else
+    if in_distro(d, alias, rdp_config_script(bind)).returncode != 0:
+        return lines(ready="false", error="could not set up the Remote Desktop server inside the distro")
+    if in_distro(d, alias, rdp_password_script(), input=secret + "\n", capture=True).returncode != 0:
+        return lines(ready="false", error="could not set the Remote Desktop password")
+    d.sh.spawn(["proot-distro", "login", alias, "--", "sh", RDP_LAUNCHER], os.path.join(d.paths.conf_dir, "rdp.log"))
+    if d.dry:
+        return 0
+    probe_host = "127.0.0.1" if bind == "0.0.0.0" else bind
+    for _ in range(40):
+        if port_open(probe_host, RDP_PORT):
+            break
+        d.sleep(0.5)
+    else:
+        return lines(ready="false", error=f"the Remote Desktop server did not start (see {os.path.join(d.paths.conf_dir, 'rdp.log')})")
+    reach = [a for a in addresses if bind == "0.0.0.0" or a == bind]
+    host = reach[0]
+    if not args.lines:
+        d.out("")
+        d.out(" " + d.style.ok("Remote Desktop is on.") + "  On the other computer (Windows: press Windows+R, type  mstsc ):")
+        d.out(f"   Computer   {d.style.bold(host + ':' + str(RDP_PORT))}" + (f"   (also {', '.join(a for a in reach if a != host)})" if len(reach) > 1 else ""))
+        d.out(f"   User       {d.style.bold(user)}")
+        d.out(f"   Password   {d.style.bold(secret)}")
+        d.out(d.style.dim(("   Only computers on your Tailscale network can reach it." if via == "tailscale" else
+                           "   Anyone on this Wi-Fi/network who knows the password can reach it: stop sharing when you are done.")))
+        d.out(d.style.dim(f"   Stop sharing with  {APP} share stop"))
+        return 0
+    return lines(ready="true", host=host, port=RDP_PORT, user=user, password=secret, addresses=",".join(reach), via=via,
+                 tailscale="connected" if ts["state"] == "connected" else "off")
+
+
+# ---------------------------------------------------------------- doctor: why programs crash on a phone
+
+def android_facts(sh, read_file: Callable[[str], str] = lambda p: open(p, encoding="utf-8").read()) -> dict:
+    facts = {"sdk": 0, "release": "", "ram_mb": 0}
+    for key, prop in (("sdk", "ro.build.version.sdk"), ("release", "ro.build.version.release")):
+        res = sh.run(["getprop", prop], capture=True)
+        if res.returncode == 0 and res.stdout.strip():
+            facts[key] = int(res.stdout.strip()) if key == "sdk" and res.stdout.strip().isdigit() else res.stdout.strip()
+    try:
+        m = re.search(r"MemTotal:\s+(\d+) kB", read_file("/proc/meminfo"))
+        facts["ram_mb"] = int(m.group(1)) // 1024 if m else 0
+    except OSError:
+        pass
+    return facts
+
+
+def do_doctor(d: Deps, args) -> int:
+    f = android_facts(d.sh, d.read_file)
+    d.out(" " + d.style.bold("Android") + f"  {f['release'] or '?'} (API {f['sdk'] or '?'})   " + d.style.bold("memory") + f"  {f['ram_mb'] or '?'} MB")
+    d.out("")
+    if f["sdk"] >= 31:
+        d.out(" " + d.style.bold("Programs that end suddenly (\"Your tab just crashed\", windows that vanish)"))
+        d.out("   Android 12 and later ends a program's helper processes when the phone as a whole has more than about 32 of them, and a")
+        d.out("   desktop has dozens. Turn this off once:")
+        d.out("   - Settings > Developer options > turn on  \"Disable child process restrictions\"  (Android 14 and later), or")
+        d.out("   - from a computer:  adb shell \"settings put global settings_enable_monitor_phantom_procs false\"")
+        d.out("   Also set Termux's battery use to \"No restrictions\" and allow it to autostart (on Xiaomi: Security > Permissions > Autostart).")
+        d.out("")
+    d.out(" " + d.style.bold("To see why one program crashed") + ": open a Terminal in the desktop and start it from there, for example")
+    d.out("   firefox 2>&1 | tail -40        google-chrome-stable 2>&1 | tail -40")
+    d.out("   The last lines say what it complained about.")
+    return 0
+
+
 # ---------------------------------------------------------------- apps
 
 @dataclass(frozen=True)
@@ -921,6 +1128,7 @@ class App:
     prepare: Dict[str, str] = field(default_factory=dict)   # per "pm" or "pm:os-id": a script to run first
     after: str = ""                                      # a script to run after installing (sh, as root)
     unavailable: Dict[str, str] = field(default_factory=dict)   # per "pm:os-id": why it cannot be had there
+    script: Dict[str, str] = field(default_factory=dict)        # per pm: a script that installs it instead of "pm install packages"
 
 
 FIREFOX_PPA = (
@@ -935,15 +1143,51 @@ CHROMIUM_FLAGS = (
     "echo 'CHROMIUM_FLAGS=\"--no-sandbox\"' > /etc/chromium/chromium.conf; "
     "for h in /home/*; do [ -d \"$h\" ] && echo '--no-sandbox' > \"$h/.config/chromium-flags.conf\" 2>/dev/null; done; true"
 )
+# Google Chrome has had an official 64-bit ARM Linux build since mid 2026 (the same .deb address with arm64 in it).
+CHROME_DEB = (
+    "export DEBIAN_FRONTEND=noninteractive; apt-get update && apt-get install -y ca-certificates curl && "
+    "A=$(dpkg --print-architecture) && curl -fsSL -o /tmp/google-chrome.deb https://dl.google.com/linux/direct/google-chrome-stable_current_$A.deb && "
+    "apt-get install -y /tmp/google-chrome.deb; R=$?; rm -f /tmp/google-chrome.deb; exit $R"
+)
+CHROME_FLAGS = (
+    "for h in /home/*; do [ -d \"$h\" ] && mkdir -p \"$h/.config\" && echo '--no-sandbox --disable-gpu --password-store=basic' > \"$h/.config/chrome-flags.conf\" 2>/dev/null; done; true"
+)
+# Firefox on a phone: no sandbox (proot cannot give it one), one content process and no site isolation (Android ends programs that start
+# too many processes, which is what "Gah. Your tab just crashed." usually is), software drawing, no animations.
+FIREFOX_PREFS = """pref("security.sandbox.content.level", 0);
+pref("dom.ipc.processCount", 1);
+pref("dom.ipc.processCount.webIsolated", 1);
+pref("fission.autostart", false);
+pref("gfx.webrender.software", true);
+pref("layers.acceleration.disabled", true);
+pref("media.hardware-video-decoding.enabled", false);
+pref("browser.cache.disk.enable", false);
+pref("browser.tabs.unloadOnLowMemory", true);
+pref("network.http.speculative-parallel-limit", 0);
+pref("general.smoothScroll", false);
+pref("toolkit.cosmeticAnimations.enabled", false);
+"""
+FIREFOX_TUNE = (
+    "for d in /usr/lib/firefox /usr/lib/firefox-esr /usr/lib64/firefox /usr/lib/firefox-developer-edition; do "
+    "[ -d \"$d\" ] && mkdir -p \"$d/defaults/pref\" && cat > \"$d/defaults/pref/mesh-phone.js\" <<'PEOF'\n" + FIREFOX_PREFS + "PEOF\n"
+    "done; true"
+)
 APPS: List[App] = [
-    App("firefox", "Firefox", "web browser",
+    App("chrome", "Google Chrome", "web browser (the official one; 64-bit ARM Linux build, Debian and Ubuntu)",
+        {"apt": ("google-chrome-stable",)},
+        script={"apt": CHROME_DEB},
+        after=CHROME_FLAGS,
+        unavailable={"dnf:fedora": "no ARM Chrome package for Fedora is known to work here: use Chromium or Firefox",
+                     "pacman:arch": "Chrome is not in Arch's own repositories: use Chromium or Firefox"}),
+    App("firefox", "Firefox", "web browser (set up to be light: one tab process, no sandbox)",
         {"apt": ("firefox",), "pacman": ("firefox",), "dnf": ("firefox",)},
         prepare={"apt:ubuntu": FIREFOX_PPA},
+        after=FIREFOX_TUNE,
         unavailable={}),
     App("chromium", "Chromium", "web browser (Chrome's open-source twin; Google Chrome itself has no phone version)",
         {"apt": ("chromium",), "pacman": ("chromium",), "dnf": ("chromium",)},
         after=CHROMIUM_FLAGS,
-        unavailable={"apt:ubuntu": "Ubuntu only ships Chromium as a snap, which cannot run here: use Firefox, or a Debian distribution"}),
+        unavailable={"apt:ubuntu": "Ubuntu only ships Chromium as a snap, which cannot run here: install Google Chrome or Firefox instead"}),
     App("libreoffice", "LibreOffice", "documents, spreadsheets, presentations",
         {"apt": ("libreoffice-writer", "libreoffice-calc", "libreoffice-impress"), "pacman": ("libreoffice-fresh",),
          "dnf": ("libreoffice-writer", "libreoffice-calc", "libreoffice-impress")}),
@@ -964,7 +1208,7 @@ def app_plan(app: App, pm: str, os_id: str, gui: str = "") -> Tuple[Optional[str
     if reason:
         return reason, [], ""
     packages = list(app.packages.get(pm, ()))
-    if not packages:
+    if not packages and not app.script.get(pm):
         return f"not available through {pm}", [], ""
     if app.key == "terminal":
         packages = [TERMINAL_OF_GUI.get(gui, "xterm")]
@@ -1013,8 +1257,9 @@ def do_apps(d: Deps, args) -> int:
             d.out(" " + d.style.bad(f"{a.title}: could not prepare the package source; the output above says why"))
             code = 1
             continue
-        if in_distro(d, alias, pm_install_script(pm, packages)).returncode != 0:
-            d.out(" " + d.style.bad(f"{a.title}: the package manager could not install it; the output above says why"))
+        install = a.script.get(pm) or pm_install_script(pm, packages)
+        if in_distro(d, alias, install).returncode != 0:
+            d.out(" " + d.style.bad(f"{a.title}: it could not be installed; the output above says why"))
             code = 1
             continue
         if a.after:
@@ -1193,7 +1438,7 @@ def do_connect(d: Deps, args) -> int:
 
     if not state.get("distro") or not state.get("gui"):
         return lines(ready="false", setup="true", error=f"nothing is set up yet: run  {APP} setup")
-    quiet = Deps(d.sh, d.paths, d.asker, d.style, out=lambda _text: None, sleep=d.sleep, banner=d.banner, alive=d.alive, kill=d.kill, environ=d.environ)
+    quiet = Deps(d.sh, d.paths, d.asker, d.style, out=lambda _text: None, sleep=d.sleep, banner=d.banner, alive=d.alive, kill=d.kill, environ=d.environ, read_file=d.read_file)
     try:
         ok = start_desktop(quiet, state, wait=args.wait)
     except Fail as e:
@@ -1224,7 +1469,7 @@ def do_status(d: Deps, args) -> int:
         running = bool(d.banner("127.0.0.1", PORT, 1.0))
         d.out(json.dumps({"configured": bool(state.get("distro") and state.get("gui")), "running": running, "host": "127.0.0.1",
                           "port": PORT, "distro": state.get("distro", ""), "gui": state.get("gui", ""),
-                          "size": state.get("size", DEFAULT_SIZE), "sound": sound_running(d), "tailscale": tailscale_summary(d.sh)}))
+                          "size": state.get("size", DEFAULT_SIZE), "sound": sound_running(d), "tailscale": tailscale_summary(d.sh, d.read_file)}))
         return 0
     d.out(render_status(gather_rows(d, state), d.style))
     return 0
@@ -1311,6 +1556,12 @@ def build_parser() -> argparse.ArgumentParser:
     ap = sub.add_parser("apps", help="install programs in the distribution: a browser, an office suite, an editor ...")
     ap.add_argument("names", nargs="*", metavar="NAME", help="firefox chromium libreoffice vlc gimp geany terminal (none: choose from a list)")
     ap.add_argument("--list", action="store_true", help="what can be installed here")
+    sh_ = sub.add_parser("share", help="share the desktop with another computer through Remote Desktop (Windows has it built in)")
+    sh_.add_argument("action", nargs="?", choices=["start", "stop", "status"], help="start (the default), stop, status")
+    sh_.add_argument("--lan", action="store_true", help="listen on every network (the same Wi-Fi), not only Tailscale")
+    sh_.add_argument("--install", action="store_true", help="install the Remote Desktop server if it is missing")
+    sh_.add_argument("--lines", action="store_true", help="key=value lines for the Mesh app")
+    sub.add_parser("doctor", help="why programs crash on a phone, and what to switch off in Android")
     sub.add_parser("stop", help="stop the desktop")
     st = sub.add_parser("status", help="what is installed and running")
     st.add_argument("--json", action="store_true")
@@ -1324,7 +1575,7 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
-HANDLERS = {"setup": do_setup, "gui": do_setup, "start": do_start, "connect": do_connect, "apps": do_apps, "stop": do_stop, "status": do_status,
+HANDLERS = {"setup": do_setup, "gui": do_setup, "start": do_start, "connect": do_connect, "share": do_share, "doctor": do_doctor, "apps": do_apps, "stop": do_stop, "status": do_status,
             "secret": do_secret, "logs": do_logs, "shell": do_shell}
 
 

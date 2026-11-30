@@ -53,6 +53,8 @@ delete what is there, and `--yes`.
 | `meshphone start` | start the desktop in the background and wait until it answers (`--size 1920x864`, `--dpi 140`) |
 | `meshphone connect` | what the Mesh app calls: starts it if needed and prints `key=value` lines (`ready`, `host`, `port`, `secret`, `size`, `gui`) |
 | `meshphone apps` | install programs in the distribution: `apps firefox`, `chromium` (Debian, not Ubuntu), `libreoffice`, `vlc`, `gimp`, `geany`, `terminal`; no names = a menu; `--list` |
+| `meshphone share` | show the desktop on another computer through Remote Desktop: `share stop`, `share status`, `--lan`, `--install`, `--lines` |
+| `meshphone doctor` | why programs crash on a phone, and what to switch off in Android |
 | `meshphone stop` | stop it |
 | `meshphone secret` | the VNC password the Mesh app needs (`--json`, `--new` to change it) |
 | `meshphone logs` | what the VNC server and the desktop printed |
@@ -73,14 +75,42 @@ need Tailscale (it only talks over 127.0.0.1); the line is there because Mesh re
 - **Menus and apps:** the Applications / Places / System menu at the top and the clock appear. (On Ubuntu, MATE's panel was set to
   a layout that needs an applet that is not installed, so the top panel stayed empty and no apps could be reached. `meshphone start`
   now rewrites its start script every time and, once, resets that layout to MATE's plain one.)
-- **Browser, terminal, office:** `meshphone apps` (above). Google Chrome has no version for phone-class processors; Chromium and
-  Firefox are the same kind of browser. The Terminal is under Applications → System Tools.
+- **Browser, terminal, office:** `meshphone apps` (above), or the **Install apps** button on the card. **Google Chrome** is on the
+  list (Google has published an official 64-bit ARM Linux build since mid 2026; Debian and Ubuntu), so are Firefox, Chromium
+  (Debian, Fedora, Arch) and LibreOffice. Firefox is set up light for a phone: one tab process, no sandbox, software drawing. The
+  Terminal is under Applications → System Tools.
 - **Background:** right-click the desktop → *Change Desktop Background*.
 - **Speed:** window effects (the compositor) are switched off, which is the biggest saving for a desktop the CPU has to draw.
   In Mesh the **Quality** button sets the desktop's size (Fast 1280 / Balanced 1600 / Sharp 2000 / Native = every pixel of the
   screen), and has a Compression switch (ZRLE on = far fewer bytes, off = raw pixels). The pointer is drawn by Mesh itself so it
   follows the finger with no delay, and the bar shows `updates/s`, `KB/s` and the drawing time, so a slow desktop can be told from
   a slow phone.
+
+## Show it on another computer: Remote Desktop
+
+The card's **Share to a laptop (Remote Desktop)** button (or `meshphone share`) starts a Remote Desktop (RDP) server in the phone's
+Linux. Windows has the client built in (press Windows+R, type `mstsc`), macOS has the Windows App, Linux has Remmina: nothing to
+install on the other computer. The dialog shows the address (`100.x.y.z:3390`), the user (`mesh`) and the password.
+
+- The desktop it shows is **its own session** and takes the size of the window you open it in (so it fits the laptop's screen at
+  its own pixels); it is not a copy of the phone's screen. Use *Cast this screen* for an exact copy of the phone's screen.
+- It listens on the phone's **Tailscale address only**, so the laptop needs Tailscale signed in to the same account. *Allow this
+  Wi-Fi too* (`meshphone share --lan`) lets anyone on the same network who knows the password in: stop sharing when done.
+- First time it installs the server (`xrdp`, a few minutes, in Termux). Debian, Ubuntu and Fedora; not Arch (not in its packages).
+- Do not use the phone's own desktop and the Remote Desktop one for the same program at once (both are the same Linux user).
+- Tested here: the generated setup against a real xrdp + a FreeRDP client (login, the MATE desktop with working menus). Not yet run
+  inside proot on a phone, and the speed there is up to the phone's CPU: it draws every pixel, whichever way it is shown.
+
+## Cast this screen
+
+The **Cast this screen** button opens Android's own casting (Miracast / Smart View). On a Windows laptop add the *Wireless Display*
+optional feature once (Settings → System → Projecting to this PC). Nothing in Mesh encodes the picture for this.
+
+## Programs that crash ("Gah. Your tab just crashed.")
+
+Android 12 and later ends a program's helper processes when the phone as a whole has more than about 32, and a desktop has dozens.
+Turn it off once: Developer options → *Disable child process restrictions* (the card's "A program keeps crashing?" opens it), and set
+Termux's battery use to unrestricted. `meshphone doctor` says what it finds and how to see why one program stopped.
 
 ## Security
 

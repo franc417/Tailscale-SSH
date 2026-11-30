@@ -641,6 +641,7 @@ class PhoneDesktopActivity : Activity() {
                 handler.post {
                     if (!current()) return@post
                     hideMessage()
+                    setControlsExpanded(false)      // the bar covers the desktop's own menu bar: out of the way until the arrow is tapped
                     statusChip.text = listOfNotNull(guiName.ifEmpty { null }, "${width}x$height").joinToString(" \u00B7 ")
                     statusChip.visibility = View.VISIBLE
                     fitSurface()
